@@ -1,0 +1,21 @@
+# 데이터베이스 (개인 입찰 이력 포함)
+*.db
+
+# 학습된 모델 (대용량)
+*.pkl
+
+# 로그 파일
+*.log
+
+# 캐시 & 상태
+crawl_cache.json
+auto_collector_state.json
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# 환경변수
+.env
