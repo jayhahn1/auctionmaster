@@ -1,0 +1,2572 @@
+﻿"""
+app.py  ?? ?섎씪?ν꽣 怨듭궗 ?낆같媛 異붿쿇 UI
+=========================================
+?ㅽ뻾:  streamlit run app.py
+"""
+
+import os, sys, pickle, sqlite3, shutil
+from datetime import datetime, date as date_cls, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.express as px
+import streamlit as st
+
+# ?? 寃쎈줈 ?ㅼ젙 ??????????????????????????????????????????????????????????????????
+PROJECT_DIR    = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_DIR))
+DB_PATH         = str(PROJECT_DIR / "g2b_data.db")
+MODEL_PATH      = str(PROJECT_DIR / "g2b_model.pkl")
+TEMP_MODEL_PATH = str(PROJECT_DIR / "g2b_model_temp.pkl")
+CRAWL_CACHE_PATH = str(PROJECT_DIR / "crawl_cache.json")
+CRAWL_CACHE_TTL  = 86_400  # 24?쒓컙(珥?
+
+# ?? my_bids ?뚯씠釉?珥덇린????????????????????????????????????????????????????????
+from auctionmaster.db import (
+    init_my_bids, upsert_my_bid, get_my_bids, get_my_bid,
+    get_pending_my_bids, update_my_bid_result, delete_my_bid, get_connection,
+)
+init_my_bids(DB_PATH)
+
+
+# ?? ?좏떥由ы떚 ?⑥닔 ??????????????????????????????????????????????????????????????
+
+def _parse_g2b_dt(s: str):
+    """G2B API ?좎쭨/?쒓컙 臾몄옄????datetime (?뚯떛 ?ㅽ뙣 ??None)."""
+    if not s:
+        return None
+    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M", "%Y%m%d %H%M", "%Y%m%d%H%M",
+                "%Y%m%d %H%M%S", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s.strip(), fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def _safe_f(v):
+    """?덉쟾??float 蹂??"""
+    if v is None:
+        return None
+    try:
+        return float(str(v).replace(",", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _days_until(openg_dt: datetime) -> int | None:
+    """媛쒖같?쇨퉴吏 ?⑥? ?쇱닔 (?뚯닔 = ?대? 吏??."""
+    if not openg_dt:
+        return None
+    return int((openg_dt - datetime.now()).total_seconds() / 86400)
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def _crawl_live_notices(
+    filter_regions: tuple,
+    filter_work_types: tuple,
+    days_back: int = 90,
+    include_unknown_wt: bool = False,
+    accessible_only: bool = True,
+    my_region: str = "Gyeonggi Gwangju",
+) -> list[dict]:
+    """
+    ?섎씪?ν꽣 API?먯꽌 ?낆같怨듦퀬 紐⑸줉???щ·留곹빀?덈떎.
+    寃곌낵??5遺꾧컙 罹먯떆?⑸땲??(踰꾪듉?쇰줈 媛깆떊 媛??.
+    """
+    from auctionmaster.api_client import fetch_bid_notice_list
+    from auctionmaster.ingest import _date_chunks
+    from auctionmaster.features import infer_region
+
+    now    = datetime.now()
+    start  = date_cls.today() - timedelta(days=days_back)
+    end    = date_cls.today()
+    seen   = set()
+    result = []
+
+    for bgn_dt, end_dt in _date_chunks(start, end, chunk_days=7):
+        for item in fetch_bid_notice_list(bgn_dt, end_dt, page_size=999):
+            notice_no = str(item.get("bidNtceNo") or "").strip()
+            if not notice_no or notice_no in seen:
+                continue
+
+            region_raw      = str(item.get("cnstrtsiteRgnNm") or "").strip()
+            org             = str(item.get("ntceInsttNm")     or "").strip()
+            wt              = str(item.get("mainCnsttyNm")    or "").strip()
+            wt_share        = str(item.get("cnsttyAccotShreRateList") or "").strip()
+            indstry_lmt_yn  = str(item.get("indstrytyLmtYn")  or "N").strip()
+            corp_rgn_lmt_yn = str(item.get("cmmnSpldmdCorpRgnLmtYn") or "N").strip()
+            # ?낆쥌?쒗븳?ы빆: mainCnsttyNm ?먮뒗 cnsttyAccotShreRateList ?먯꽌 泥댄겕
+            wt_combined = wt + " " + wt_share
+
+            # 吏???꾪꽣 (怨듭궗?꾩옣 or 諛쒖＜湲곌?)
+            if filter_regions:
+                combined = region_raw + " " + org
+                if not any(kw in combined for kw in filter_regions):
+                    continue
+
+            # ?? 李멸?媛??吏??젣???꾪꽣 ????????????????????????????????????????
+            # ?뚯궗?뚯옱吏(my_region)媛 李멸?媛?μ???뿉 ?ы븿?섎뒗吏 ?먮떒
+            # API???쒗븳Y/N留??쒓났 ???꾩옣吏??cnstrtsiteRgnNm)???쒗븳吏??쑝濡?洹쇱궗
+            if accessible_only and corp_rgn_lmt_yn == "Y":
+                # my_region?????대쫫 異붿텧 (?? "寃쎄린??愿묒＜?? ??"寃쎄린??)
+                _my_province = my_region.split()[0] if my_region.split() else my_region
+                # ?꾩옣吏??씠 ??province) ?⑥쐞?대㈃ ?????덉쓽 紐⑤뱺 ?쒓뎔 李멸? 媛??
+                # ?꾩옣吏??씠 ??援??⑥쐞?대㈃ ???대떦 ?쒓뎔 ?뚯옱 ?낆껜留?李멸? 媛??
+                _rgn_words = region_raw.split()
+                if len(_rgn_words) <= 1:
+                    # "寃쎄린?? ???⑥뼱 = ???⑥쐞 ??媛숈? ?꾨㈃ 李멸? 媛??
+                    _accessible = _my_province in region_raw
+                else:
+                    # "寃쎄린??愿묒＜?? ???⑥뼱 ?댁긽 = ??援??⑥쐞 ?쒗븳
+                    # ??my_region???대떦 ??援곌낵 ?쇱튂?댁빞 李멸? 媛??
+                    _accessible = any(w in my_region for w in _rgn_words[1:])
+                if not _accessible:
+                    continue
+
+            # 怨듭쥌 ?꾪꽣
+            if filter_work_types:
+                if wt_combined.strip():
+                    # API???낆쥌 ?뺣낫媛 ?덉쑝硫????ㅼ썙??留ㅼ묶
+                    if not any(kw in wt_combined for kw in filter_work_types):
+                        continue
+                else:
+                    # API???낆쥌 ?뺣낫 ?놁쓬
+                    if indstry_lmt_yn == "N":
+                        pass  # ?낆쥌 臾댁젣??????긽 ?ы븿
+                    elif not include_unknown_wt:
+                        # ?낆쥌?쒗븳Y?댁?留?API 誘몄젣怨???泥댄겕諛뺤뒪 ?ㅼ젙???곕쫫
+                        continue
+
+            openg_str      = str(item.get("opengDt")    or "").strip()
+            bid_close_str  = str(item.get("bidClseDt")  or "").strip()
+
+            openg_dt = _parse_g2b_dt(openg_str)
+            # ?대? 媛쒖같??怨듦퀬 ?쒖쇅
+            if openg_dt and openg_dt < now:
+                continue
+
+            region = region_raw or infer_region(org)
+            # 湲곗큹湲덉븸 ?곗젙 (紐⑤뜽 ?숈뒿 湲곗? = 遺媛???ы븿 湲덉븸)
+            # 1?쒖쐞: bssamt (媛쒖같寃곌낵 API?먯꽌??吏곸젒 ?쒓났, 怨듦퀬紐⑸줉 API?먮뒗 ?놁쓬)
+            # 2?쒖쐞: presmptPrce(異붿젙媛寃? 遺媛???쒖쇅) + VAT(遺媛媛移섏꽭) = 湲곗큹湲덉븸 異붿젙
+            # 3?쒖쐞: presmptPrce ?⑤룆 (VAT ?꾨뱶 ?녿뒗 寃쎌슦 理쒗썑 ?대갚)
+            _presmpt = _safe_f(item.get("presmptPrce"))
+            _vat     = _safe_f(item.get("VAT"))
+            bssamt   = (
+                _safe_f(item.get("bssamt"))
+                or ((_presmpt + _vat) if _presmpt and _vat else None)
+                or (_presmpt * 1.1  if _presmpt else None)
+                or _presmpt
+            )
+            bid_method = str(item.get("sucsfbidMthdNm") or "").strip()
+            detail_url = str(item.get("bidNtceDtlUrl") or "").strip()
+
+            # ?낆쥌 ?쒖떆??臾몄옄??寃곗젙
+            # 1?쒖쐞: mainCnsttyNm
+            # 2?쒖쐞: cnsttyAccotShreRateList ?뚯떛 (?? "[議곌꼍?앹옱?띿떆?ㅻЪ怨듭궗??100]" ??"議곌꼍?앹옱?띿떆?ㅻЪ怨듭궗??)
+            # 3?쒖쐞: ?낆쥌?쒗븳Y ??"?낆쥌?쒗븳?덉쓬(怨듦퀬?뺤씤)" / N ??"?낆쥌 臾댁젣??
+            if wt:
+                wt_display = wt
+            elif wt_share:
+                import re as _re
+                _types = _re.findall(r'\[([^\^]+)\^', wt_share)
+                if _types:
+                    wt_display = _types[0] if len(_types) == 1 else f"{_types[0]} ??{len(_types)-1}醫?
+                else:
+                    wt_display = wt_share
+            elif indstry_lmt_yn == "Y":
+                wt_display = "?낆쥌?쒗븳?덉쓬(怨듦퀬?뺤씤)"
+            else:
+                wt_display = "?낆쥌 臾댁젣??
+
+            seen.add(notice_no)
+            result.append({
+                "notice_no":        notice_no,
+                "notice_name":      str(item.get("bidNtceNm") or "").strip(),
+                "org_name":         org,
+                "region":           region,
+                "work_type":        wt,          # ?꾪꽣???먮낯
+                "work_type_disp":   wt_display,  # ?붾㈃ ?쒖떆??
+                "indstry_lmt_yn":   indstry_lmt_yn,
+                "corp_rgn_lmt_yn":  corp_rgn_lmt_yn,  # 吏??젣?쒖뿬遺 Y/N
+                "base_amount":      bssamt,
+                "lower_rate":       _safe_f(item.get("sucsfbidLwltRate")),
+                "bid_deadline":     bid_close_str,
+                "open_datetime":    openg_str,
+                "openg_dt":         openg_dt,
+                "bid_method":       bid_method,
+                "detail_url":       detail_url,
+            })
+
+    result.sort(key=lambda x: x.get("open_datetime") or "9999")
+    return result
+
+
+def _lookup_notices_by_no(notice_nos: list[str]) -> list[dict]:
+    """
+    怨듦퀬踰덊샇 紐⑸줉?쇰줈 ?섎씪?ν꽣 API?먯꽌 吏곸젒 怨듦퀬 ?뺣낫瑜?議고쉶?⑸땲??
+    'R26BK01359096-000' ?뺤떇??踰덊샇??泥섎━?⑸땲??
+    """
+    from auctionmaster.api_client import fetch_bid_notice_by_no
+    from auctionmaster.features import infer_region
+
+    results = []
+    for raw_no in notice_nos:
+        raw_no = raw_no.strip()
+        if not raw_no:
+            continue
+        # "R26BK01359096-000" ??怨듦퀬踰덊샇=R26BK01359096, 李⑥닔=000
+        notice_no  = raw_no.split("-")[0].strip() if "-" in raw_no else raw_no
+        notice_ord = raw_no.split("-")[1].strip() if "-" in raw_no else "000"
+
+        items = list(fetch_bid_notice_by_no(notice_no, max_retries=3))
+        if not items:
+            # 李⑥닔 ?ы븿 踰꾩쟾???쒕룄
+            items = list(fetch_bid_notice_by_no(raw_no, max_retries=2))
+
+        if items:
+            item = items[0]
+            region_raw = str(item.get("cnstrtsiteRgnNm") or "").strip()
+            org        = str(item.get("ntceInsttNm")     or "").strip()
+            wt         = str(item.get("mainCnsttyNm")    or "").strip()
+            openg_str  = str(item.get("opengDt")         or "").strip()
+            # bssamt ?놁쑝硫?presmptPrce(?덉젙媛寃? ?대갚
+            bssamt     = _safe_f(item.get("bssamt")) or _safe_f(item.get("presmptPrce"))
+            bid_method = str(item.get("sucsfbidMthdNm") or "").strip()
+            detail_url = str(item.get("bidNtceDtlUrl")  or "").strip()
+            results.append({
+                "notice_no":    str(item.get("bidNtceNo") or notice_no),
+                "notice_name":  str(item.get("bidNtceNm") or "").strip(),
+                "org_name":     org,
+                "region":       region_raw or infer_region(org),
+                "work_type":    wt,
+                "base_amount":  bssamt,
+                "lower_rate":   _safe_f(item.get("sucsfbidLwltRate")),
+                "bid_deadline": str(item.get("bidClseDt") or "").strip(),
+                "open_datetime": openg_str,
+                "openg_dt":     _parse_g2b_dt(openg_str),
+                "bid_method":   bid_method,
+                "detail_url":   detail_url,
+                "_found": True,
+            })
+        else:
+            # API?먯꽌 紐?李얠? 寃쎌슦 ??怨듦퀬踰덊샇留??덈뒗 stub
+            results.append({
+                "notice_no":   notice_no,
+                "notice_name": f"(議고쉶 ?ㅽ뙣: {raw_no})",
+                "org_name": "", "region": "", "work_type": "",
+                "base_amount": None, "lower_rate": None,
+                "bid_deadline": "", "open_datetime": "", "openg_dt": None,
+                "_found": False,
+            })
+    return results
+
+
+def _check_openg_results(pending_bids: list[dict]) -> dict:
+    """
+    媛쒖같寃곌낵 API濡?pending ?ъ같?ㅼ쓽 寃곌낵瑜??뺤씤?⑸땲??
+    諛섑솚: {notice_no: {win_bid, progress, corp_info, bidders_count}}
+    """
+    from auctionmaster.api_client import fetch_openg_result_list
+
+    results = {}
+    for bid in pending_bids:
+        openg_dt = _parse_g2b_dt(bid.get("open_datetime") or "")
+        if not openg_dt:
+            continue
+        date_str = openg_dt.strftime("%Y%m%d")
+        bgn = date_str + "0000"
+        end = date_str + "2359"
+        for item in fetch_openg_result_list(bgn, end):
+            if item.get("bidNtceNo") == bid["notice_no"]:
+                corp_info = item.get("opengCorpInfo") or ""
+                win_bid   = None
+                if corp_info and "^" in corp_info and corp_info != "?숈같?덉젙???ㅼ닔":
+                    parts = corp_info.split("^")
+                    if len(parts) >= 4:
+                        win_bid = _safe_f(parts[3])
+                results[bid["notice_no"]] = {
+                    "win_bid":       win_bid,
+                    "progress":      item.get("progrsDivCdNm") or "",
+                    "corp_info":     corp_info,
+                    "bidders_count": item.get("prtcptCnum"),
+                }
+                break
+    return results
+
+# ?? ?섏씠吏 ?ㅼ젙 ????????????????????????????????????????????????????????????????
+st.set_page_config(
+    page_title="?섎씪?ν꽣 ?낆같媛 異붿쿇",
+    page_icon="?룛截?,
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ?? ?ㅽ????????????????????????????????????????????????????????????????????????
+st.markdown("""
+<style>
+  .metric-box {
+    background: #f0f4ff; border-radius: 10px;
+    padding: 16px 20px; margin: 6px 0;
+  }
+  .result-bid {
+    font-size: 2.4rem; font-weight: 800; color: #1a3caa;
+    letter-spacing: -1px;
+  }
+  .result-label { font-size: 0.85rem; color: #666; margin-bottom: 2px; }
+  .formula-box {
+    background: #1e1e1e; color: #d4d4d4; border-radius: 8px;
+    padding: 14px 18px; font-family: monospace; font-size: 0.88rem;
+    line-height: 1.7;
+  }
+  .warn-box {
+    background: #fff8e1; border-left: 4px solid #f9a825;
+    padding: 10px 14px; border-radius: 4px; font-size: 0.88rem;
+  }
+  .good-box {
+    background: #e8f5e9; border-left: 4px solid #43a047;
+    padding: 10px 14px; border-radius: 4px; font-size: 0.88rem;
+  }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧
+# ?곗씠??濡쒕뜑 (罹먯떆)
+# ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧
+
+@st.cache_resource
+def load_model():
+    with open(MODEL_PATH, "rb") as f:
+        return pickle.load(f)
+
+@st.cache_data
+def load_db_stats():
+    conn = sqlite3.connect(DB_PATH)
+    c    = conn.cursor()
+
+    c.execute("SELECT COUNT(*) FROM tenders")
+    total = c.fetchone()[0]
+
+    c.execute("SELECT COUNT(*) FROM tenders WHERE base_amount>0 AND est_price>0")
+    n_trainable = c.fetchone()[0]
+
+    c.execute("SELECT COUNT(*) FROM tenders WHERE lower_rate IS NOT NULL AND lower_rate>0")
+    n_lower = c.fetchone()[0]
+
+    c.execute("SELECT COUNT(*) FROM reserve_prices")
+    n_rp = c.fetchone()[0]
+
+    # ?꾩껜 P_ratio 紐⑸줉 (numpy濡??듦퀎 怨꾩궛)
+    c.execute("SELECT est_price/base_amount FROM tenders WHERE base_amount>0 AND est_price>0")
+    ratios = [row[0] for row in c.fetchall() if row[0]]
+
+    c.execute("""SELECT DISTINCT region FROM tenders
+                 WHERE region IS NOT NULL AND region != ''
+                 ORDER BY region""")
+    regions = [row[0] for row in c.fetchall()]
+
+    c.execute("""SELECT DISTINCT work_type FROM tenders
+                 WHERE work_type IS NOT NULL AND work_type != ''
+                 ORDER BY work_type""")
+    work_types = [row[0] for row in c.fetchall()]
+
+    # lower_rate 遺꾪룷 (寃쎄린)
+    c.execute("""SELECT lower_rate FROM tenders
+                 WHERE lower_rate IS NOT NULL AND lower_rate>0
+                 AND region LIKE '%寃쎄린%'
+                 ORDER BY lower_rate""")
+    lr_vals = [row[0] for row in c.fetchall()]
+
+    # ?숈뒿???ㅼ젣 ?ъ슜??P_ratio ?쒓퀎??
+    c.execute("""SELECT open_datetime, est_price/base_amount as pr
+                 FROM tenders
+                 WHERE base_amount>0 AND est_price>0 AND region LIKE '%寃쎄린%'
+                 ORDER BY open_datetime""")
+    ts_rows = c.fetchall()
+
+    conn.close()
+    return dict(
+        total=total, n_trainable=n_trainable, n_lower=n_lower, n_rp=n_rp,
+        ratios=ratios, regions=regions, work_types=work_types,
+        lr_vals=lr_vals, ts_rows=ts_rows,
+    )
+
+
+@st.cache_data
+def load_bid_analysis():
+    """?ъ같瑜?/ gap / 李멸??낆껜??遺꾩꽍 (API ?놁씠 DB ??opengCorpInfo ??궛 ?곗씠??."""
+    conn = sqlite3.connect(DB_PATH)
+    c    = conn.cursor()
+
+    # ?ъ같瑜?= win_bid / est_price 횞 100
+    c.execute("""
+        SELECT CAST(win_bid AS REAL) / est_price * 100
+        FROM tenders
+        WHERE win_bid IS NOT NULL AND win_bid > 0
+          AND est_price IS NOT NULL AND est_price > 0
+    """)
+    bid_rates = [row[0] for row in c.fetchall()
+                 if row[0] is not None and 60 <= row[0] <= 100]
+
+    # gap = ?ъ같瑜????숈같?섑븳??
+    c.execute("""
+        SELECT CAST(win_bid AS REAL) / est_price * 100 - lower_rate
+        FROM tenders
+        WHERE win_bid IS NOT NULL AND win_bid > 0
+          AND est_price IS NOT NULL AND est_price > 0
+          AND lower_rate IS NOT NULL AND lower_rate > 0
+    """)
+    gaps = [row[0] for row in c.fetchall()
+            if row[0] is not None and -10 <= row[0] <= 20]
+
+    # 李멸??낆껜??
+    c.execute("""
+        SELECT bidders_count FROM tenders
+        WHERE bidders_count IS NOT NULL AND bidders_count > 0
+    """)
+    bidders = [row[0] for row in c.fetchall()]
+
+    # ?붾퀎 ?ъ같瑜?異붿씠 (寃쎄린 吏??
+    c.execute("""
+        SELECT substr(open_datetime,1,7) AS ym,
+               COUNT(*) AS cnt,
+               AVG(CAST(win_bid AS REAL) / est_price * 100) AS avg_br,
+               MIN(CAST(win_bid AS REAL) / est_price * 100) AS min_br,
+               MAX(CAST(win_bid AS REAL) / est_price * 100) AS max_br
+        FROM tenders
+        WHERE win_bid > 0 AND est_price > 0 AND open_datetime IS NOT NULL
+          AND region LIKE '%寃쎄린%'
+          AND CAST(win_bid AS REAL) / est_price * 100 BETWEEN 60 AND 100
+        GROUP BY ym
+        ORDER BY ym
+    """)
+    monthly_br = c.fetchall()
+
+    conn.close()
+    return dict(bid_rates=bid_rates, gaps=gaps,
+                bidders=bidders, monthly_br=monthly_br)
+
+
+@st.cache_data
+def load_trainable_detail():
+    """?숈뒿 媛???곗씠?곗쓽 ?좎쭨 踰붿쐞 諛??붾퀎 P_ratio 吏묎퀎 諛섑솚."""
+    conn = sqlite3.connect(DB_PATH)
+    c    = conn.cursor()
+
+    c.execute("""
+        SELECT MIN(open_datetime), MAX(open_datetime), COUNT(*)
+        FROM tenders WHERE base_amount>0 AND est_price>0
+    """)
+    mn, mx, tot = c.fetchone()
+
+    c.execute("""
+        SELECT substr(open_datetime,1,7) as ym,
+               COUNT(*)                              as cnt,
+               AVG(CAST(est_price AS REAL)/base_amount) as avg_pr,
+               MIN(CAST(est_price AS REAL)/base_amount) as min_pr,
+               MAX(CAST(est_price AS REAL)/base_amount) as max_pr
+        FROM tenders
+        WHERE base_amount>0 AND est_price>0 AND open_datetime IS NOT NULL
+        GROUP BY ym
+        ORDER BY ym
+    """)
+    monthly = c.fetchall()  # [(ym, cnt, avg_pr, min_pr, max_pr), ...]
+
+    conn.close()
+    return dict(min_dt=mn, max_dt=mx, total=tot, monthly=monthly)
+
+
+def _recommend(notice: dict, bundle: dict) -> dict:
+    """bundle ?먯꽌 吏곸젒 異붾줎 (recommend.py ?섏〈 ?놁씠)."""
+    from auctionmaster.features import build_feature_matrix, prepare_features
+    from config   import MONTE_CARLO_SAMPLES, TARGET_INVALID_PROB, DEFAULT_TICK_UNIT
+    import math
+
+    row = {
+        "notice_no": "LIVE", "notice_ord": "000",
+        "notice_name": notice.get("notice_name", ""),
+        "org_name":    notice.get("org_name", "__UNKNOWN__"),
+        "region":      notice.get("region", "__UNKNOWN__"),
+        "work_type":   notice.get("work_type", "__UNKNOWN__"),
+        "base_amount": float(notice["base_amount"]),
+        "open_datetime": notice.get("open_datetime", ""),
+        "est_price":   float(notice["base_amount"]),   # dummy
+        "win_bid":     None, "second_bid": None,
+        "bidders_count": None, "lower_rate": None,
+    }
+    df  = prepare_features(pd.DataFrame([row]), for_training=False)
+    X   = build_feature_matrix(df, bundle["encoders"], fit=False)
+
+    preds = {q: float(m.predict(X)[0]) for q, m in bundle["models"].items()}
+    qs    = sorted(preds)
+    q20   = preds.get(0.2, preds[qs[0]])
+    q50   = preds.get(0.5, preds[qs[len(qs)//2]])
+    q80   = preds.get(0.8, preds[qs[-1]])
+    q20, q80 = min(q20, q50), max(q50, q80)
+
+    sm          = bundle["safety_margin"]
+    ba          = float(notice["base_amount"])
+    lower_rate  = float(notice["lower_rate"]) / 100.0
+    p_hat_adj   = (q50 + sm) * ba
+
+    # Monte Carlo
+    rng      = np.random.default_rng(42)
+    n_mc     = MONTE_CARLO_SAMPLES
+    p_samp   = rng.triangular(min(q20,q50), q50, max(q50,q80), n_mc)
+    p_sim    = p_samp * ba
+    max_d    = max(p_hat_adj * 0.01, 1_000_000)
+    deltas   = np.linspace(0, max_d, 500)
+
+    best_d = max_d; best_pv = 0.0
+    best_below = 1.0; best_above = 0.0
+    for d in deltas:
+        bid_c = lower_rate * p_hat_adj + d
+        ll    = lower_rate * p_sim
+        valid = (bid_c >= ll) & (bid_c <= p_sim)
+        pv    = float(np.mean(valid))
+        if pv >= (1 - TARGET_INVALID_PROB):
+            best_d = d; best_pv = pv
+            best_below = float(np.mean(bid_c < ll))
+            best_above = float(np.mean(bid_c > p_sim))
+            break
+
+    tick         = DEFAULT_TICK_UNIT
+    bid_raw      = lower_rate * p_hat_adj + best_d
+    bid_min      = int(math.ceil(lower_rate * p_hat_adj / (tick or 1)) * (tick or 1)) + (tick or 1)
+    bid_rec      = max(int(math.ceil(bid_raw / (tick or 1)) * (tick or 1)), bid_min)
+    bid_rec      = min(bid_rec, int(p_hat_adj))
+    bid_rate     = bid_rec / p_hat_adj * 100 if p_hat_adj > 0 else 0.0
+
+    return dict(
+        q20=q20, q50=q50, q80=q80, sm=sm,
+        p_hat_adj=p_hat_adj, lower_limit=lower_rate * p_hat_adj,
+        bid_recommended=bid_rec, bid_rate=bid_rate,
+        mc_valid=best_pv, mc_below=best_below, mc_above=best_above,
+        best_delta=best_d, p_sim=p_sim, p_samp=p_samp,
+        lower_rate=lower_rate, base_amount=ba,
+    )
+
+
+# ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧
+# ?ъ씠?쒕컮 ??紐⑤뜽 ?뺣낫
+# ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧
+
+with st.sidebar:
+    st.title("?룛截??낆같媛 異붿쿇 ?붿쭊")
+    st.caption("?섎씪?ν꽣 怨듭궗 遺꾩쐞???뚭? 紐⑤뜽")
+    st.divider()
+
+    if not Path(MODEL_PATH).exists():
+        st.error("紐⑤뜽 ?뚯씪 ?놁쓬: `g2b_model.pkl`\n\n`python main.py train` ?ㅽ뻾 ???ъ떆?묓븯?몄슂.")
+        st.stop()
+
+    bundle = load_model()
+    stats  = bundle["train_stats"]
+    db     = load_db_stats()
+
+    st.subheader("?뱤 ?꾩옱 紐⑤뜽")
+    col1, col2 = st.columns(2)
+    col1.metric("?숈뒿 ?섑뵆", f"{stats['n_train']:,}")
+    col2.metric("寃利??섑뵆", f"{stats['n_test']:,}")
+    col1.metric("MAE", f"{stats['test_mae']:.5f}")
+    col2.metric("RMSE", f"{stats['test_rmse']:.5f}")
+    st.metric("紐⑥쓽 ?좏슚??, f"{stats['sim_valid_rate']*100:.1f} %",
+              delta=f"?섑븳誘몃떖 {stats['sim_inv_below']*100:.1f}%",
+              delta_color="inverse")
+
+    train_date = bundle.get("train_date","?")[:10]
+    st.caption(f"?숈뒿?? {train_date}")
+    fr = bundle.get("filter_regions") or ["?꾩껜"]
+    st.caption(f"吏???꾪꽣: {', '.join(fr)}")
+    ds = bundle.get("date_start"); de = bundle.get("date_end")
+    if ds or de:
+        st.caption(f"湲곌컙: {ds or '?'} ~ {de or '?'}")
+
+    st.divider()
+    st.subheader("?뾼截?DB ?꾪솴")
+    st.metric("珥?怨듦퀬", f"{db['total']:,}")
+    st.metric("?덉젙媛寃?蹂댁쑀", f"{db['n_trainable']:,}")
+    st.metric("?덈퉬媛寃??덉퐫??, f"{db['n_rp']:,}")
+    st.metric("?숈같?섑븳??蹂댁쑀", f"{db['n_lower']:,}")
+
+
+# ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧
+# ???덉씠?꾩썐
+# ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧
+
+tab_monitor, tab_rec, tab_model, tab_data, tab_retrain, tab_mybids = st.tabs([
+    "?뵒 怨듦퀬 紐⑤땲?곕쭅",
+    "?렞 ?낆같媛 異붿쿇",
+    "?뱪 紐⑤뜽 ?섏떇 & ?깅뒫",
+    "?뱢 ?숈뒿 ?곗씠??遺꾩꽍",
+    "?숋툘 湲곌컙蹂??ы븰??,
+    "?뱥 ???낆같 ?대젰",
+])
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# TAB 0 : 怨듦퀬 紐⑤땲?곕쭅
+# ??????????????????????????????????????????????????????????????????????????????
+
+with tab_monitor:
+    st.header("?뵒 ?섎씪?ν꽣 怨듦퀬 紐⑤땲?곕쭅")
+    st.caption("?ㅼ젙??吏??룹뾽醫?議곌굔??留욌뒗 ?좉퇋 怨듦퀬瑜??щ·留곹븯???낆같 湲고븳 ?쒖쑝濡?蹂댁뿬以띾땲??")
+
+    # ?? 罹먯떆 ?먮룞 蹂듭썝 (24h) ????????????????????????????????????????????????
+    if "mon_notices" not in st.session_state:
+        try:
+            import json as _json
+            _cp = Path(CRAWL_CACHE_PATH)
+            if _cp.exists():
+                _cache = _json.loads(_cp.read_text(encoding="utf-8"))
+                _age_sec = datetime.now().timestamp() - float(_cache.get("ts", 0))
+                if _age_sec < CRAWL_CACHE_TTL:
+                    # openg_dt ?ы뙆??(datetime? JSON 吏곷젹??遺덇?濡??쒓굅 ??蹂듭썝)
+                    for _cn in _cache.get("notices", []):
+                        _cn["openg_dt"] = _parse_g2b_dt(_cn.get("open_datetime", ""))
+                    st.session_state["mon_notices"] = _cache["notices"]
+                    _cache_age_h = int(_age_sec // 3600)
+                    _cache_age_m = int((_age_sec % 3600) // 60)
+                    st.info(
+                        f"?뮶 ??λ맂 紐⑸줉 蹂듭썝 ({_cache_age_h}?쒓컙 {_cache_age_m}遺????щ·留? "
+                        f"{len(_cache['notices'])}嫄?. '怨듦퀬 ?щ·留? 踰꾪듉?쇰줈 媛깆떊 媛??",
+                        icon="?뱛",
+                    )
+        except Exception:
+            pass  # 罹먯떆 ?ㅻ쪟 ??臾댁떆
+
+    # ?? 怨듦퀬踰덊샇 吏곸젒 議고쉶 ????????????????????????????????????????????????????
+    with st.expander("?뵊 怨듦퀬踰덊샇 吏곸젒 議고쉶 (R26BK... ?뺤떇 ?ы븿)", expanded=True):
+        direct_col1, direct_col2 = st.columns([4, 1])
+        with direct_col1:
+            direct_nos_input = st.text_area(
+                "怨듦퀬踰덊샇 ?낅젰 (以꾨컮轅??먮뒗 ?쇳몴濡?援щ텇, '-000' 李⑥닔 ?ы븿 媛??",
+                placeholder="R26BK01359096-000\nR26BK01351885-000\n?먮뒗 20250901234",
+                height=80,
+                help="?섎씪?ν꽣 ?ъ씠?몄뿉 ?쒖떆??怨듦퀬踰덊샇瑜?洹몃?濡??낅젰?섏꽭??,
+            )
+        with direct_col2:
+            st.markdown("<div style='padding-top:28px'></div>", unsafe_allow_html=True)
+            direct_lookup_btn = st.button(
+                "?뵇 議고쉶",
+                use_container_width=True,
+                type="primary",
+                key="direct_lookup_btn",
+            )
+
+        if direct_lookup_btn and direct_nos_input.strip():
+            # ?쇳몴쨌以꾨컮轅덉쑝濡?遺꾨━
+            raw_list = [
+                x.strip()
+                for x in direct_nos_input.replace(",", "\n").splitlines()
+                if x.strip()
+            ]
+            with st.spinner(f"{len(raw_list)}嫄?吏곸젒 議고쉶 以???):
+                try:
+                    found_notices = _lookup_notices_by_no(raw_list)
+                    # 湲곗〈 ?щ·留?寃곌낵??蹂묓빀 (以묐났 ?쒓굅)
+                    existing = st.session_state.get("mon_notices", [])
+                    existing_nos = {n["notice_no"] for n in existing}
+                    added = 0
+                    for n in found_notices:
+                        if n["notice_no"] not in existing_nos:
+                            existing.append(n)
+                            added += 1
+                        else:
+                            # 湲곗〈 ??ぉ 媛깆떊
+                            for i, e in enumerate(existing):
+                                if e["notice_no"] == n["notice_no"]:
+                                    existing[i] = n
+                                    break
+                    st.session_state["mon_notices"] = existing
+                    ok = [n for n in found_notices if n.get("_found")]
+                    fail = [n for n in found_notices if not n.get("_found")]
+                    if ok:
+                        soeok_nos = [n['notice_no'] for n in ok if "?뚯븸?섏쓽" in n.get("bid_method", "")]
+                        msg = f"??{len(ok)}嫄?議고쉶 ?깃났: {', '.join(n['notice_no'] for n in ok)}"
+                        st.success(msg)
+                        if soeok_nos:
+                            st.info(f"?뱄툘 **?뚯븸?섏쓽寃ъ쟻** 怨듦퀬 ?ы븿 ({', '.join(soeok_nos)}): AI 異붿쿇 紐⑤뜽? 蹂듭닔?덇? 諛⑹떇??理쒖쟻?붾릺???덉뼱 李멸퀬?⑹쑝濡쒕쭔 ?쒖슜?섏꽭??")
+                    if fail:
+                        st.warning(
+                            f"?좑툘 {len(fail)}嫄?API?먯꽌 李얠쓣 ???놁쓬: "
+                            f"{', '.join(n['notice_no'] for n in fail)}\n\n"
+                            "怨듦퀬踰덊샇 ?뺤떇???ㅻⅤ嫄곕굹, 怨듭궗 ?댁쇅???낆같 ?좏삎?????덉뒿?덈떎."
+                        )
+                except Exception as _de:
+                    st.error(f"??吏곸젒 議고쉶 ?ㅻ쪟: {_de}")
+
+    st.divider()
+
+    # ?? ?щ·留??ㅼ젙 ??????????????????????????????????????????????????????????
+    cm1, cm2, cm3 = st.columns([2, 2, 1])
+    with cm1:
+        mon_regions = st.multiselect(
+            "吏???ㅼ썙??,
+            options=["寃쎄린??愿묒＜??, "寃쎄린", "愿묒＜??, "?쒖슱", "?몄쿇", "?섏썝??, "?깅궓??, "?⑹씤??],
+            default=["寃쎄린??愿묒＜??, "寃쎄린"],
+            help="怨듭궗?꾩옣 吏???먮뒗 諛쒖＜湲곌?紐낆뿉 ?ы븿???ㅼ썙??,
+        )
+    with cm2:
+        mon_work_types = st.multiselect(
+            "?낆쥌?쒗븳?ы빆",
+            options=["議곌꼍?앹옱", "議곌꼍?앹옱?띿떆?ㅻЪ怨듭궗??, "議곌꼍", "議곌꼍?쒖꽕臾?, "?좊ぉ", "嫄댁텞", "?꾨줈", "怨듭썝"],
+            default=["議곌꼍?앹옱"],
+            help="二쇨났醫?mainCnsttyNm) ?먮뒗 ?낆쥌怨듭쑀??cnsttyAccotShreRateList)???ы븿???ㅼ썙??\n'議곌꼍?앹옱' = 議곌꼍?앹옱?띿떆?ㅻЪ怨듭궗??4993) ?꾩슜 ?꾪꽣.\n鍮꾩썙?먮㈃ 紐⑤뱺 ?낆쥌 寃??",
+        )
+        mon_include_unknown_wt = st.checkbox(
+            "?낆쥌 誘멸린??怨듦퀬 ?ы븿",
+            value=False,
+            help="API?먯꽌 ?낆쥌?뺣낫瑜??쒓났?섏? ?딅뒗 怨듦퀬(??70%)???ы븿?⑸땲??\n"
+                 "?섎씪?ν꽣 ?곸꽭?섏씠吏?먯꽌 ?낆쥌??吏곸젒 ?뺤씤?댁빞 ?⑸땲??",
+        )
+        mon_accessible_only = st.checkbox(
+            "???곕━ 吏??李멸?媛??怨듦퀬留?,
+            value=True,
+            help="吏??젣??Y) 怨듦퀬 以?'寃쎄린??愿묒＜?? ?뚯옱 ?낆껜媛 李멸? 遺덇??ν븳 怨듦퀬瑜??쒖쇅?⑸땲??\n"
+                 "??吏??젣?쒖뾾??N) ????긽 ?ы븿\n"
+                 "??吏??젣?쏽 + ?꾩옣??'寃쎄린??(???꾩껜) ???ы븿\n"
+                 "??吏??젣?쏽 + ?꾩옣??'寃쎄린??愿묒＜?? ???ы븿\n"
+                 "??吏??젣?쏽 + ?꾩옣??? ??援??섏썝?? ?⑹씤???? ???쒖쇅",
+        )
+    with cm3:
+        mon_days_back = st.number_input(
+            "議고쉶 湲곌컙 (??",
+            min_value=7, max_value=180, value=14, step=7,
+            help="?ㅻ뒛濡쒕????뚭툒 議고쉶???쇱닔 (14??沅뚯옣 ~30珥? 30??~90珥? 湲몄닔濡??먮젮吏?",
+        )
+
+    c_crawl, c_result_chk = st.columns(2)
+
+    with c_crawl:
+        crawl_btn = st.button(
+            "?뵇  怨듦퀬 ?щ·留?,
+            type="primary",
+            use_container_width=True,
+            help="?섎씪?ν꽣 OpenAPI瑜??몄텧?섏뿬 理쒖떊 怨듦퀬瑜?媛?몄샃?덈떎",
+        )
+
+    with c_result_chk:
+        result_chk_btn = st.button(
+            "?뱤  ???ъ같 寃곌낵 ?뺤씤",
+            use_container_width=True,
+            help="my_bids 以?媛쒖같?쇱씠 吏??pending 嫄대뱾??寃곌낵瑜?API濡?議고쉶?⑸땲??,
+        )
+
+    # ?? ?щ·留??ㅽ뻾 ??????????????????????????????????????????????????????????
+    if crawl_btn:
+        _crawl_live_notices.clear()   # 罹먯떆 ?대━????媛뺤젣 媛깆떊
+        with st.spinner(f"?섎씪?ν꽣 API ?몄텧 以???({mon_days_back}??湲곗? ??{max(15, mon_days_back*3)}珥??뚯슂)"):
+            try:
+                notices = _crawl_live_notices(
+                    tuple(mon_regions),
+                    tuple(mon_work_types),
+                    days_back=mon_days_back,
+                    include_unknown_wt=mon_include_unknown_wt,
+                    accessible_only=mon_accessible_only,
+                    my_region="寃쎄린??愿묒＜??,
+                )
+                st.session_state["mon_notices"] = notices
+                st.session_state["mon_filter_regions"] = mon_regions
+                st.session_state["mon_filter_wt"] = mon_work_types
+                st.success(f"??{len(notices)}嫄?怨듦퀬 議고쉶 ?꾨즺")
+                # ?? 罹먯떆 ?뚯씪 ???(24h ?좎?) ???????????????????????????????
+                try:
+                    import json as _json
+                    _save_notices = []
+                    for _n in notices:
+                        _nd = dict(_n)
+                        _nd.pop("openg_dt", None)  # datetime ???쒓굅 ??濡쒕뱶 ???ы뙆??
+                        _save_notices.append(_nd)
+                    Path(CRAWL_CACHE_PATH).write_text(
+                        _json.dumps(
+                            {"ts": datetime.now().timestamp(), "notices": _save_notices},
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass  # ????ㅽ뙣 ??臾댁떆 (湲곕뒫???곹뼢 ?놁쓬)
+            except Exception as _e:
+                st.error(f"???щ·留??ㅻ쪟: {_e}")
+
+    # ?? 寃곌낵 ?뺤씤 ?ㅽ뻾 ????????????????????????????????????????????????????????
+    if result_chk_btn:
+        _conn_rc = get_connection(DB_PATH)
+        pending = get_pending_my_bids(_conn_rc)
+        _conn_rc.close()
+
+        if not pending:
+            st.info("?꾩옱 媛쒖같?쇱씠 吏??pending ?ъ같???놁뒿?덈떎.")
+        else:
+            with st.spinner(f"{len(pending)}嫄?媛쒖같寃곌낵 ?뺤씤 以???):
+                try:
+                    results = _check_openg_results(pending)
+                    updated = 0
+                    _conn_up = get_connection(DB_PATH)
+                    for bid in pending:
+                        r = results.get(bid["notice_no"])
+                        if r:
+                            # ???ъ같媛媛 ?숈같媛蹂대떎 ??쑝硫???媛?μ꽦???놁쓬(lost)
+                            # ?숈같?뺣낫 ?놁씠 progress留??덉쓣 ???덉쓬
+                            prog = r.get("progress", "")
+                            if "?숈같" in prog or "?꾨즺" in prog:
+                                my_amt = bid.get("my_bid_amount") or 0
+                                win_amt = r.get("win_bid")
+                                is_win = 1 if (win_amt and abs(my_amt - win_amt) < 10000) else 0
+                                status = "won" if is_win else "lost"
+                            elif "?좎같" in prog:
+                                status = "invalid"
+                            else:
+                                status = "lost"
+                            update_my_bid_result(
+                                _conn_up, bid["notice_no"],
+                                status=status,
+                                actual_win_amt=r.get("win_bid"),
+                                is_my_win=1 if status == "won" else 0,
+                            )
+                            updated += 1
+                    _conn_up.commit()
+                    _conn_up.close()
+                    if updated:
+                        st.success(f"??{updated}嫄?寃곌낵 ?낅뜲?댄듃 ?꾨즺")
+                    else:
+                        st.info("?꾩쭅 寃곌낵瑜?媛?몄삱 ???녿뒗 怨듦퀬媛 ?덇굅?? 紐⑤몢 ?대? 泥섎━?섏뿀?듬땲??")
+                except Exception as _e2:
+                    st.error(f"??寃곌낵 ?뺤씤 ?ㅻ쪟: {_e2}")
+
+    # ?? 怨듦퀬 紐⑸줉 ?쒖떆 ????????????????????????????????????????????????????????
+    mon_notices = st.session_state.get("mon_notices", [])
+
+    if not mon_notices:
+        st.info("?몘 '怨듦퀬 ?щ·留? 踰꾪듉???뚮윭 理쒖떊 怨듦퀬瑜?遺덈윭?ㅼ꽭??")
+    else:
+        st.divider()
+
+        # ?? 寃?됱갹 + 吏???꾪꽣 ????????????????????????????????????????????????
+        _fs_col1, _fs_col2 = st.columns([2, 3])
+        with _fs_col1:
+            search_q = st.text_input(
+                "?뵊 寃곌낵 ??寃??,
+                placeholder="怨듦퀬紐? 湲곌?紐? 怨듦퀬踰덊샇, ?낆쥌??,
+                key="mon_search_q",
+            )
+        with _fs_col2:
+            # 怨듦퀬?먯꽌 吏??紐⑸줉 異붿텧 (??援??⑥쐞, 嫄댁닔 ?ы븿)
+            from collections import Counter
+            def _extract_city(region_str: str) -> str:
+                """'寃쎄린??愿묒＜?? ??'愿묒＜??,  '?쒖슱?밸퀎??媛뺣궓援? ??'媛뺣궓援?,  ?⑥뼱 1媛쒕㈃ 洹몃?濡?""
+                parts = (region_str or "湲고?").strip().split()
+                return parts[1] if len(parts) >= 2 else (parts[0] if parts else "湲고?")
+            _region_counts = Counter(
+                _extract_city(n.get("region") or "湲고?")
+                for n in mon_notices
+            )
+            # 嫄댁닔 ?대┝李⑥닚 ?듭뀡 紐⑸줉
+            _region_options = [f"{r} ({c}嫄?" for r, c in _region_counts.most_common()]
+            sel_regions = st.multiselect(
+                "?뱧 吏???꾪꽣",
+                options=_region_options,
+                default=[],
+                placeholder="??援??좏깮 ???대떦 怨듦퀬留??쒖떆",
+                key="mon_region_filter",
+            )
+            # ?좏깮??吏???ㅼ썙??(愿꾪샇 ??遺遺꾨쭔)
+            _sel_region_kws = [r.split(" (")[0] for r in sel_regions]
+
+        # ?꾪꽣 ?곸슜 (寃?됱뼱 + 吏??AND 議곌굔)
+        filtered_notices = mon_notices
+        if _sel_region_kws:
+            filtered_notices = [
+                n for n in filtered_notices
+                if any(kw in (n.get("region") or "") for kw in _sel_region_kws)
+            ]
+        if search_q.strip():
+            _q = search_q.strip().lower()
+            filtered_notices = [
+                n for n in filtered_notices
+                if _q in (n.get("notice_name") or "").lower()
+                or _q in (n.get("org_name")    or "").lower()
+                or _q in (n.get("notice_no")   or "").lower()
+                or _q in (n.get("region")       or "").lower()
+                or _q in (n.get("work_type")    or "").lower()
+            ]
+
+        total_cnt    = len(mon_notices)
+        filtered_cnt = len(filtered_notices)
+        _filter_active = search_q.strip() or _sel_region_kws
+        _hdr_col, _dl_col = st.columns([5, 1])
+        with _hdr_col:
+            if _filter_active:
+                st.subheader(f"?뱥 怨듦퀬 紐⑸줉 ({filtered_cnt}嫄?/ ?꾩껜 {total_cnt}嫄?")
+            else:
+                st.subheader(f"?뱥 怨듦퀬 紐⑸줉 ({total_cnt}嫄?")
+        with _dl_col:
+            import io as _io
+            _df_dl = pd.DataFrame([{
+                "怨듦퀬踰덊샇":       n.get("notice_no", ""),
+                "怨듦퀬紐?:         n.get("notice_name", ""),
+                "諛쒖＜湲곌?":       n.get("org_name", ""),
+                "吏??:           n.get("region", ""),
+                "?낆쥌?쒗븳?ы빆":   n.get("work_type_disp") or n.get("work_type") or "",
+                "湲곗큹/?덉젙湲덉븸(??": n.get("base_amount"),
+                "?섑븳??%)":      n.get("lower_rate"),
+                "?낆같留덇컧":       n.get("bid_deadline", ""),
+                "媛쒖같?쇱떆":       n.get("open_datetime", ""),
+                "?곸꽭URL":        n.get("detail_url", ""),
+            } for n in filtered_notices])
+            _buf = _io.BytesIO()
+            _df_dl.to_excel(_buf, index=False, engine="openpyxl")
+            st.download_button(
+                "?뱿 ?묒?",
+                data=_buf.getvalue(),
+                file_name=f"g2b_{date_cls.today()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+
+        # ??湲곕벑濡?怨듦퀬踰덊샇 紐⑸줉
+        _conn_mn = get_connection(DB_PATH)
+        _my_bids_map = {b["notice_no"]: b for b in get_my_bids(_conn_mn)}
+        _conn_mn.close()
+
+        if _filter_active and filtered_cnt == 0:
+            st.warning("議곌굔???대떦?섎뒗 怨듦퀬媛 ?놁뒿?덈떎.")
+
+        for idx, notice in enumerate(filtered_notices):
+            openg_dt  = notice.get("openg_dt")
+            days_left = _days_until(openg_dt)
+            ba        = notice.get("base_amount")
+            lr        = notice.get("lower_rate")
+            already   = notice["notice_no"] in _my_bids_map
+
+            # D-day 諭껋?
+            if days_left is None:
+                badge = "燧?D-?"
+                badge_color = "#888"
+            elif days_left <= 3:
+                badge = f"?뵶 D-{days_left}"
+                badge_color = "#c62828"
+            elif days_left <= 7:
+                badge = f"?윝 D-{days_left}"
+                badge_color = "#e65100"
+            else:
+                badge = f"?윟 D-{days_left}"
+                badge_color = "#2e7d32"
+
+            with st.container():
+                # ?뚯븸?섏쓽寃ъ쟻 ?щ? ?뺤씤
+                bid_method = notice.get("bid_method", "")
+                is_soeok = "?뚯븸?섏쓽" in bid_method
+                detail_url = notice.get("detail_url", "")
+
+                row_cols = st.columns([0.5, 4, 2.2, 0.9, 1.5, 1.5])
+
+                with row_cols[0]:
+                    st.markdown(
+                        f"<div style='font-size:1.1rem;font-weight:700;"
+                        f"color:{badge_color};padding-top:6px'>{badge}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                with row_cols[1]:
+                    # ?뚯븸?섏쓽寃ъ쟻 諭껋?
+                    soeok_tag = (
+                        "<span style='background:#fff3e0;color:#e65100;border:1px solid #ffb74d;"
+                        "border-radius:4px;padding:1px 6px;font-size:0.75rem;margin-left:6px'>"
+                        "?뚯븸?섏쓽</span>"
+                    ) if is_soeok else ""
+                    # 吏??젣??諭껋?
+                    _crl = notice.get("corp_rgn_lmt_yn", "N")
+                    rgn_lmt_tag = (
+                        "<span style='background:#e8f5e9;color:#2e7d32;border:1px solid #81c784;"
+                        "border-radius:4px;padding:1px 6px;font-size:0.75rem;margin-left:6px'>"
+                        "吏??젣?쒖뾾??/span>"
+                    ) if _crl == "N" else (
+                        "<span style='background:#fff8e1;color:#f57f17;border:1px solid #ffca28;"
+                        "border-radius:4px;padding:1px 6px;font-size:0.75rem;margin-left:6px'>"
+                        "吏??젣??/span>"
+                    )
+                    # ?곸꽭蹂닿린 留곹겕
+                    link_tag = (
+                        f" <a href='{detail_url}' target='_blank' "
+                        f"style='font-size:0.75rem;color:#1976d2'>?뵕 ?곸꽭蹂닿린</a>"
+                    ) if detail_url else ""
+                    _wt_disp = notice.get("work_type_disp") or notice.get("work_type") or "?낆쥌 誘멸린??
+                    st.markdown(
+                        f"**{notice.get('notice_name', '怨듦퀬紐??놁쓬')}**{soeok_tag}{rgn_lmt_tag}{link_tag}  \n"
+                        f"<span style='color:#555;font-size:0.82rem'>"
+                        f"?뱧 {notice.get('region', '-')} &nbsp;|&nbsp; "
+                        f"?룫 {notice.get('org_name', '-')} &nbsp;|&nbsp; "
+                        f"?뵩 {_wt_disp}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        f"怨듦퀬踰덊샇: {notice['notice_no']} &nbsp;|&nbsp; "
+                        f"媛쒖같: {notice.get('open_datetime', '-')}"
+                    )
+
+                with row_cols[2]:
+                    if ba:
+                        amt_lbl = "?덉젙媛寃? if is_soeok else "湲곗큹湲덉븸"
+                        st.metric(amt_lbl, f"{int(ba):,}??)
+                    else:
+                        st.caption("湲덉븸 誘명솗??)
+
+                with row_cols[3]:
+                    if lr:
+                        st.metric("?섑븳??, f"{lr:.3f}%")
+                    else:
+                        st.caption("?섑븳??誘명솗??)
+
+                with row_cols[4]:
+                    if already:
+                        my_b = _my_bids_map[notice["notice_no"]]
+                        status_labels = {
+                            "pending": "???湲곗쨷",
+                            "won": "?룇 ?숈같",
+                            "lost": "??誘몃굺李?,
+                            "invalid": "?좑툘 ?좎같",
+                        }
+                        st.markdown(
+                            f"<div style='color:#1565c0;font-size:0.85rem;"
+                            f"padding-top:8px'>"
+                            f"???ъ같?깅줉<br>{status_labels.get(my_b['status'], my_b['status'])}</div>",
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        st.caption("")
+
+                with row_cols[5]:
+                    _nno = notice["notice_no"]
+                    _res_key = f"mon_res_{_nno}"
+                    _btn_label = "?뱤 寃곌낵 ?リ린" if _res_key in st.session_state else "?렞 遺꾩꽍?섍린"
+                    if st.button(
+                        _btn_label,
+                        key=f"mon_analyze_{_nno}",
+                        use_container_width=True,
+                        type="primary" if _res_key in st.session_state else "secondary",
+                    ):
+                        if _res_key in st.session_state:
+                            # 寃곌낵 ?좉? ?リ린
+                            del st.session_state[_res_key]
+                            st.session_state.pop(f"mon_confirm_{_nno}", None)
+                            st.rerun()
+                        else:
+                            # 利됱떆 遺꾩꽍 ?ㅽ뻾
+                            _notice_input = {
+                                "notice_name":   notice.get("notice_name", ""),
+                                "base_amount":   float(notice.get("base_amount") or 350_000_000),
+                                "lower_rate":    notice.get("lower_rate") or 89.745,
+                                "region":        notice.get("region", ""),
+                                "work_type":     notice.get("work_type", ""),
+                                "org_name":      notice.get("org_name", ""),
+                                "open_datetime": notice.get("open_datetime", ""),
+                            }
+                            try:
+                                _res_val = _recommend(_notice_input, bundle)
+                                st.session_state[_res_key] = _res_val
+                            except Exception as _re:
+                                st.error(f"遺꾩꽍 ?ㅻ쪟: {_re}")
+
+            # ?? ?몃씪??遺꾩꽍 寃곌낵 + ????뺤씤李??????????????????????????????
+            _nno     = notice["notice_no"]
+            _res_key = f"mon_res_{_nno}"
+            _conf_key = f"mon_confirm_{_nno}"
+
+            if _res_key in st.session_state:
+                _res = st.session_state[_res_key]
+                bid_rec  = _res["bid_recommended"]
+                p_hat    = _res["p_hat_adj"]
+                mc_valid = _res["mc_valid"] * 100
+
+                with st.container():
+                    st.markdown(
+                        "<div style='background:#f0f4ff;border-left:4px solid #1976d2;"
+                        "border-radius:6px;padding:12px 16px;margin:6px 0'>",
+                        unsafe_allow_html=True,
+                    )
+                    _rc = st.columns([2, 2, 2, 3])
+                    _rc[0].metric("??異붿쿇 ?ъ같媛", f"{bid_rec/1e6:.3f}M??)
+                    _rc[1].metric("?덉젙媛寃?異붿젙", f"{p_hat/1e6:.3f}M??)
+                    _rc[2].metric("MC ?좏슚?뺣쪧", f"{mc_valid:.1f}%",
+                                  delta="?묓샇" if mc_valid >= 80 else "?좎＜??,
+                                  delta_color="normal" if mc_valid >= 80 else "inverse")
+                    with _rc[3]:
+                        if st.button("?????낆같紐⑸줉??異붽?",
+                                     key=f"mon_add_{_nno}", type="primary",
+                                     use_container_width=True):
+                            st.session_state[_conf_key] = True
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+                # ?뺤씤李?(異붽? 踰꾪듉 ?대┃ ??
+                if st.session_state.get(_conf_key):
+                    with st.form(key=f"mon_form_{_nno}"):
+                        st.markdown("**?뱥 ?ъ같 ?깅줉 ?뺤씤**")
+                        _fc1, _fc2 = st.columns(2)
+                        with _fc1:
+                            _form_no  = st.text_input("怨듦퀬踰덊샇", value=_nno)
+                            _form_amt = st.number_input(
+                                "?ъ같湲덉븸 (??",
+                                value=int(bid_rec), min_value=1_000_000,
+                                max_value=50_000_000_000, step=1_000, format="%d",
+                            )
+                        with _fc2:
+                            _form_ddl  = st.text_input(
+                                "?낆같留덇컧",
+                                value=notice.get("bid_deadline", ""),
+                            )
+                            _form_memo = st.text_input("硫붾え", placeholder="?먯쑀 硫붾え")
+                        _fsub_col, _fcancel_col = st.columns(2)
+                        _form_submit = _fsub_col.form_submit_button(
+                            "?뮶 ???, type="primary", use_container_width=True)
+                        _form_cancel = _fcancel_col.form_submit_button(
+                            "痍⑥냼", use_container_width=True)
+
+                        if _form_submit:
+                            if not _form_no.strip():
+                                st.error("怨듦퀬踰덊샇瑜??낅젰?섏꽭??")
+                            else:
+                                try:
+                                    _rec = {
+                                        "notice_no":      _form_no.strip(),
+                                        "notice_name":    notice.get("notice_name", ""),
+                                        "org_name":       notice.get("org_name", ""),
+                                        "region":         notice.get("region", ""),
+                                        "work_type":      notice.get("work_type", ""),
+                                        "base_amount":    float(notice.get("base_amount") or 0),
+                                        "lower_rate":     float(notice.get("lower_rate") or 89.745),
+                                        "bid_deadline":   _form_ddl.strip() or None,
+                                        "open_datetime":  notice.get("open_datetime", ""),
+                                        "my_bid_amount":  float(_form_amt),
+                                        "my_bid_rate":    float(_form_amt) / p_hat * 100 if p_hat > 0 else None,
+                                        "recommended_amt": float(bid_rec),
+                                        "mc_valid_pct":   float(mc_valid),
+                                        "status":         "pending",
+                                        "memo":           _form_memo.strip() or None,
+                                    }
+                                    _conn_s = get_connection(DB_PATH)
+                                    upsert_my_bid(_conn_s, _rec)
+                                    _conn_s.commit()
+                                    _conn_s.close()
+                                    st.success(f"??**{_form_no.strip()}** ???낆같紐⑸줉????λ릱?듬땲??")
+                                    st.session_state.pop(_conf_key, None)
+                                    st.session_state.pop(_res_key, None)
+                                    st.rerun()
+                                except Exception as _se:
+                                    st.error(f"??????ㅻ쪟: {_se}")
+                        if _form_cancel:
+                            st.session_state.pop(_conf_key, None)
+                            st.rerun()
+
+            st.divider()
+
+        # ?? ?뚯씠釉?酉?(?꾩껜 紐⑸줉) ?????????????????????????????????????????????
+        with st.expander("?뱞 ?뚯씠釉붾줈 蹂닿린 (?꾩껜 紐⑸줉)"):
+            tbl_df = pd.DataFrame([{
+                "怨듦퀬踰덊샇":    n["notice_no"],
+                "怨듦퀬紐?:      n.get("notice_name", ""),
+                "湲곌?":        n.get("org_name", ""),
+                "吏??:        n.get("region", ""),
+                "?낆쥌":        n.get("work_type", ""),
+                "湲곗큹湲덉븸(留뚯썝)": int(n["base_amount"] / 10000) if n.get("base_amount") else None,
+                "?섑븳??%)":   n.get("lower_rate"),
+                "媛쒖같?덉젙":    n.get("open_datetime", ""),
+                "?ъ같?깅줉":    "?? if n["notice_no"] in _my_bids_map else "",
+            } for n in mon_notices])
+            st.dataframe(tbl_df, use_container_width=True, hide_index=True)
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# TAB 1 : ?낆같媛 異붿쿇
+# ??????????????????????????????????????????????????????????????????????????????
+
+with tab_rec:
+    # ?? ?먮룞 ?낅젰 泥섎━ ??????????????????????????????????????????????????????
+    _af_gen  = st.session_state.get("_af_gen", 0)
+    _af_data = st.session_state.get("_af_data", {})
+
+    if _af_data:
+        st.info(
+            f"?뵒 **怨듦퀬 紐⑤땲?곕쭅**?먯꽌 ?좏깮??怨듦퀬媛 ?먮룞 ?낅젰?섏뿀?듬땲??  \n"
+            f"怨듦퀬紐? {_af_data.get('notice_name', '-')}  |  "
+            f"怨듦퀬踰덊샇: {_af_data.get('notice_no', '-')}",
+            icon="?렞",
+        )
+
+    st.header("怨듦퀬 ?뺣낫 ?낅젰")
+
+    c1, c2 = st.columns([1, 1], gap="large")
+
+    with c1:
+        notice_no_inp = st.text_input(
+            "怨듦퀬踰덊샇",
+            value=_af_data.get("notice_no", ""),
+            placeholder="?? R26BK01360650 (?좏깮)",
+            help="?섎씪?ν꽣 怨듦퀬踰덊샇. ?낅젰?섎㈃ ?ъ같 ?깅줉 ???먮룞 諛섏쁺?⑸땲??",
+            key=f"inp_notice_no_{_af_gen}",
+        )
+
+        notice_name = st.text_input(
+            "怨듦퀬紐?,
+            value=_af_data.get("notice_name", "寃쎄린??愿묒＜???꾩떆怨듭썝 議곌꼍?쒖꽕臾??ㅼ튂 怨듭궗"),
+            placeholder="怨듦퀬紐?(?좏깮)",
+            key=f"inp_notice_name_{_af_gen}",
+        )
+
+        base_amount = st.number_input(
+            "湲곗큹湲덉븸 (?? ???꾩닔",
+            min_value=1_000_000, max_value=50_000_000_000,
+            value=int(_af_data.get("base_amount") or 350_000_000),
+            step=1_000_000,
+            format="%d",
+            help="?섎씪?ν꽣 怨듦퀬臾몄쓽 湲곗큹湲덉븸",
+            key=f"inp_base_amount_{_af_gen}",
+        )
+        base_amount = int(base_amount)
+
+        lower_rate = st.number_input(
+            "?숈같?섑븳??(%) ???꾩닔",
+            min_value=60.0, max_value=100.0,
+            value=float(_af_data.get("lower_rate") or 89.745),
+            step=0.001, format="%.3f",
+            help="怨듦퀬臾몄쓽 ?숈같?섑븳??(?? 87.745)",
+            key=f"inp_lower_rate_{_af_gen}",
+        )
+
+    with c2:
+        _af_region_val = _af_data.get("region", "")
+        _region_options = ["(吏곸젒?낅젰)"] + db["regions"]
+        _region_index = 0
+        if _af_region_val and _af_region_val in db["regions"]:
+            _region_index = db["regions"].index(_af_region_val) + 1
+        elif "寃쎄린??愿묒＜?? in db["regions"]:
+            _region_index = db["regions"].index("寃쎄린??愿묒＜??) + 1
+
+        region = st.selectbox(
+            "怨듭궗 ?꾩옣 吏??,
+            options=_region_options,
+            index=_region_index,
+            help="吏곸젒 ?낅젰 ?좏깮 ???꾨옒 ?띿뒪?몃컯???ъ슜",
+            key=f"inp_region_{_af_gen}",
+        )
+        if region == "(吏곸젒?낅젰)":
+            region = st.text_input(
+                "吏??吏곸젒?낅젰",
+                value=_af_region_val or "寃쎄린",
+                key=f"inp_region_text_{_af_gen}",
+            )
+
+        _af_wt_val = _af_data.get("work_type", "")
+        _wt_options = ["(吏곸젒?낅젰)"] + db["work_types"]
+        _wt_index = 0
+        if _af_wt_val and _af_wt_val in db["work_types"]:
+            _wt_index = db["work_types"].index(_af_wt_val) + 1
+        elif "議곌꼍?앹옱?띿떆?ㅻЪ怨듭궗?? in db["work_types"]:
+            _wt_index = db["work_types"].index("議곌꼍?앹옱?띿떆?ㅻЪ怨듭궗??) + 1
+
+        work_type = st.selectbox(
+            "二쇨났醫?(?낆쥌)",
+            options=_wt_options,
+            index=_wt_index,
+            help="吏곸젒 ?낅젰 ?좏깮 ???꾨옒 ?띿뒪?몃컯???ъ슜",
+            key=f"inp_work_type_{_af_gen}",
+        )
+        if work_type == "(吏곸젒?낅젰)":
+            work_type = st.text_input(
+                "?낆쥌 吏곸젒?낅젰",
+                value=_af_wt_val or "",
+                key=f"inp_work_type_text_{_af_gen}",
+            )
+
+        org_name = st.text_input(
+            "諛쒖＜湲곌?紐?,
+            value=_af_data.get("org_name", "寃쎄린??愿묒＜??),
+            placeholder="?? 寃쎄린???섏썝??,
+            key=f"inp_org_name_{_af_gen}",
+        )
+
+        _af_open_str = _af_data.get("open_datetime", "")
+        _af_open_dt  = _parse_g2b_dt(_af_open_str)
+        _default_open_dt = (
+            _af_open_dt.date() if _af_open_dt
+            else datetime(2025, 9, 10).date()
+        )
+        open_dt = st.date_input(
+            "媛쒖같 ?덉젙??,
+            value=_default_open_dt,
+            key=f"inp_open_dt_{_af_gen}",
+        )
+
+    _rec_btn_cols = st.columns([4, 1])
+    with _rec_btn_cols[0]:
+        run_btn = st.button("?뵇 異붿쿇 ?낆같媛 怨꾩궛", type="primary",
+                            use_container_width=True)
+    with _rec_btn_cols[1]:
+        if st.button("?뿊截?寃곌낵 珥덇린??, use_container_width=True,
+                     help="異붿쿇 寃곌낵? ?깅줉 ?쇱쓣 吏?곷땲??):
+            st.session_state.pop("rec_res", None)
+            st.session_state.pop("rec_saved_ok", None)
+            st.rerun()
+
+    st.divider()
+
+    # 怨꾩궛 踰꾪듉 ?대┃ ????session_state?????(由щ윴 ?꾩뿉??寃곌낵 ?좎?)
+    if run_btn:
+        notice = {
+            "notice_name":   notice_name,
+            "base_amount":   base_amount,
+            "lower_rate":    lower_rate,
+            "region":        region,
+            "work_type":     work_type if work_type != "(吏곸젒?낅젰)" else "",
+            "org_name":      org_name,
+            "open_datetime": str(open_dt) + " 11:00:00",
+        }
+        with st.spinner("Monte Carlo ?쒕??덉씠???ㅽ뻾 以???):
+            st.session_state["rec_res"] = _recommend(notice, bundle)
+        st.session_state.pop("rec_saved_ok", None)  # ?댁쟾 ?깃났 硫붿떆吏 珥덇린??
+
+    # ????깃났 硫붿떆吏 (由щ윴 ?꾩뿉???좎?)
+    if st.session_state.get("rec_saved_ok"):
+        st.success(st.session_state["rec_saved_ok"])
+
+    if "rec_res" not in st.session_state:
+        st.info("?꾩뿉??怨듦퀬 ?뺣낫瑜??낅젰?섍퀬 '異붿쿇 ?낆같媛 怨꾩궛' 踰꾪듉???꾨Ⅴ?몄슂.")
+    else:
+        res = st.session_state["rec_res"]
+
+        # ?? 寃곌낵 ?ㅻ뜑 ??????????????????????????????????????????????????????
+        st.subheader("?뱥 異붿쿇 寃곌낵")
+
+        c_bid, c_est, c_lower = st.columns(3)
+        with c_bid:
+            st.markdown('<div class="result-label">??異붿쿇 ?ъ같媛</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="result-bid">{res["bid_recommended"]:,.0f} ??/div>',
+                        unsafe_allow_html=True)
+            st.caption(f"?ъ같瑜?{res['bid_rate']:.4f} %")
+        with c_est:
+            st.metric("?덉젙媛寃?異붿젙 (P?_adj)",
+                      f"{res['p_hat_adj']:,.0f} ??,
+                      delta=f"+{(res['p_hat_adj']/base_amount-1)*100:.3f}% vs 湲곗큹湲덉븸")
+        with c_lower:
+            st.metric("?섑븳湲덉븸 異붿젙",
+                      f"{res['lower_limit']:,.0f} ??,
+                      delta=f"{lower_rate:.3f}% 횞 P?_adj")
+
+        st.divider()
+
+        # ?? P_ratio 遺꾩쐞???????????????????????????????????????????????????
+        c_q, c_mc = st.columns(2)
+
+        with c_q:
+            st.subheader("P_ratio ?덉륫 遺꾩쐞??)
+            q_df = pd.DataFrame({
+                "遺꾩쐞??: ["Q0.2", "Q0.5 (以묒븰)", "Q0.8"],
+                "P_ratio": [res["q20"], res["q50"], res["q80"]],
+                "?덉젙媛寃?異붿젙 (??": [
+                    res["q20"] * base_amount,
+                    res["q50"] * base_amount,
+                    res["q80"] * base_amount,
+                ],
+            })
+            st.dataframe(q_df.style.format({
+                "P_ratio": "{:.5f}",
+                "?덉젙媛寃?異붿젙 (??": "{:,.0f}",
+            }), use_container_width=True, hide_index=True)
+            st.caption(f"?덉쟾留덉쭊 灌_s = +{res['sm']:.6f}  ?? "
+                       f"P?_adj = (Q50 + 灌_s) 횞 湲곗큹湲덉븸")
+
+        with c_mc:
+            st.subheader("Monte Carlo 由ъ뒪??)
+            mc_valid = res["mc_valid"] * 100
+            mc_below = res["mc_below"] * 100
+            mc_above = res["mc_above"] * 100
+
+            gauge = go.Figure(go.Indicator(
+                mode="gauge+number",
+                value=mc_valid,
+                domain={"x": [0, 1], "y": [0, 1]},
+                title={"text": "?좏슚 ?ъ같 ?뺣쪧 (%)"},
+                number={"suffix": "%", "font": {"size": 36}},
+                gauge={
+                    "axis": {"range": [0, 100]},
+                    "bar": {"color": "#2196F3"},
+                    "steps": [
+                        {"range": [0, 60],  "color": "#ffcdd2"},
+                        {"range": [60, 80], "color": "#fff9c4"},
+                        {"range": [80, 100],"color": "#c8e6c9"},
+                    ],
+                    "threshold": {
+                        "line": {"color": "red", "width": 3},
+                        "thickness": 0.75, "value": 80,
+                    },
+                },
+            ))
+            gauge.update_layout(height=200, margin=dict(t=30,b=0,l=20,r=20))
+            st.plotly_chart(gauge, use_container_width=True)
+
+            col_a, col_b = st.columns(2)
+            col_a.metric("?섑븳誘몃떖 ?뺣쪧", f"{mc_below:.2f} %",
+                         delta_color="inverse",
+                         delta=("?뺤긽" if mc_below < 5 else "??二쇱쓽"))
+            col_b.metric("?덇?珥덇낵 ?뺣쪧", f"{mc_above:.2f} %")
+
+        st.divider()
+
+        # ?? Monte Carlo 遺꾪룷 李⑦듃 ??????????????????????????????????????????
+        st.subheader("?뱤 ?덉젙媛寃?Monte Carlo 遺꾪룷 (10,000??")
+
+        bid_val    = res["bid_recommended"]
+        lower_vals = res["lower_rate"] * res["p_sim"]
+        p_sim_arr  = res["p_sim"]
+
+        valid_mask = (bid_val >= lower_vals) & (bid_val <= p_sim_arr)
+        below_mask = bid_val < lower_vals
+        above_mask = bid_val > p_sim_arr
+
+        fig_mc = go.Figure()
+        # 遺꾪룷 ?덉뒪?좉렇??
+        fig_mc.add_trace(go.Histogram(
+            x=p_sim_arr / 1e6,
+            nbinsx=80,
+            name="?덉젙媛寃?遺꾪룷",
+            marker_color="rgba(33,150,243,0.45)",
+            marker_line=dict(color="rgba(33,150,243,0.8)", width=0.5),
+        ))
+        # ?섏쭅?? ?섑븳, 異붿쿇?낆같媛, P_hat_adj
+        for val, color, label, dash in [
+            (res["lower_limit"]/1e6,  "#e53935", f"?섑븳 {res['lower_limit']/1e6:.2f}M", "dash"),
+            (bid_val/1e6,             "#1b5e20", f"異붿쿇?ъ같媛 {bid_val/1e6:.2f}M", "solid"),
+            (res["p_hat_adj"]/1e6,    "#0d47a1", f"P?_adj {res['p_hat_adj']/1e6:.2f}M", "dot"),
+        ]:
+            fig_mc.add_vline(x=val, line_color=color, line_dash=dash, line_width=2,
+                             annotation_text=label, annotation_position="top",
+                             annotation_font_color=color)
+
+        fig_mc.update_layout(
+            xaxis_title="?덉젙媛寃?(諛깅쭔??",
+            yaxis_title="鍮덈룄",
+            height=320,
+            margin=dict(t=40, b=40),
+            showlegend=False,
+            template="plotly_white",
+        )
+        st.plotly_chart(fig_mc, use_container_width=True)
+
+        # ?? 怨꾩궛 ?곸꽭 ??????????????????????????????????????????????????????
+        with st.expander("?뵢 怨꾩궛 ?곸꽭 蹂닿린"):
+            st.markdown(f"""
+| ??ぉ | 媛?|
+|---|---|
+| 湲곗큹湲덉븸 (B) | {base_amount:,.0f} ??|
+| ?숈같?섑븳??(貫) | {lower_rate:.3f} % = {res['lower_rate']:.5f} |
+| Q0.2 (P_ratio) | {res['q20']:.5f} ??{res['q20']*base_amount:,.0f} ??|
+| Q0.5 (P_ratio) | {res['q50']:.5f} ??{res['q50']*base_amount:,.0f} ??|
+| Q0.8 (P_ratio) | {res['q80']:.5f} ??{res['q80']*base_amount:,.0f} ??|
+| ?덉쟾留덉쭊 (灌_s) | +{res['sm']:.6f} |
+| **P?_adj** | **(Q50 + 灌_s) 횞 B = {res['p_hat_adj']:,.0f} ??* |
+| **?섑븳湲덉븸 異붿젙** | **貫 횞 P?_adj = {res['lower_limit']:,.0f} ??* |
+| 理쒖쟻 灌 (MC) | {res['best_delta']:,.0f} ??|
+| **??異붿쿇 ?ъ같媛** | **貫 횞 P?_adj + 灌 = {bid_val:,.0f} ??* |
+| MC ?좏슚?뺣쪧 | {res['mc_valid']*100:.2f} % |
+""")
+
+        # ?? ?ъ같 ?깅줉 ??????????????????????????????????????????????????????????
+        st.divider()
+        st.subheader("?뱷 ??怨듦퀬 ?ъ같 ?깅줉")
+
+        # 怨듦퀬踰덊샇: ?꾩뿉??吏곸젒 ?낅젰??媛??곗꽑, ?놁쑝硫?紐⑤땲?곕쭅 ???먮룞?낅젰 媛?
+        _af_notice_no = notice_no_inp.strip() or _af_data.get("notice_no", "")
+        _af_bid_deadline = _af_data.get("bid_deadline", "")
+
+        with st.form(key=f"bid_register_form_{_af_gen}"):
+            reg_cols = st.columns([2, 2, 1])
+            with reg_cols[0]:
+                reg_notice_no = st.text_input(
+                    "怨듦퀬踰덊샇 ???꾩닔",
+                    value=_af_notice_no,
+                    placeholder="?? R26BK01360650",
+                    help="?섎씪?ν꽣 怨듦퀬踰덊샇 (?곷떒 ?낅젰移??먮뒗 紐⑤땲?곕쭅 ??뿉???먮룞 ?낅젰??",
+                )
+                reg_deadline = st.text_input(
+                    "?낆같 留덇컧?쇱떆",
+                    value=_af_bid_deadline,
+                    placeholder="?? 20250905 1400",
+                )
+            with reg_cols[1]:
+                reg_bid_amt = st.number_input(
+                    "???ъ같湲덉븸 (?? ??,
+                    min_value=1_000_000,
+                    max_value=50_000_000_000,
+                    value=int(res["bid_recommended"]),
+                    step=1_000,
+                    format="%d",
+                    help="?ㅼ젣 ?ъ같 ?덉젙 湲덉븸 (異붿쿇媛 湲곕낯 ?낅젰)",
+                )
+                reg_memo = st.text_area("硫붾え", height=68, placeholder="?먯쑀 硫붾え")
+            with reg_cols[2]:
+                st.markdown("<div style='padding-top:32px'></div>", unsafe_allow_html=True)
+                reg_submit = st.form_submit_button(
+                    "?뮶 ?깅줉",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+            if reg_submit:
+                if not reg_notice_no.strip():
+                    st.error("怨듦퀬踰덊샇瑜??낅젰?섏꽭??")
+                else:
+                    _my_bid_rate = (
+                        float(reg_bid_amt) / res["p_hat_adj"] * 100
+                        if res.get("p_hat_adj") and res["p_hat_adj"] > 0
+                        else None
+                    )
+                    _rec = {
+                        "notice_no":      reg_notice_no.strip(),
+                        "notice_name":    notice_name,
+                        "org_name":       org_name,
+                        "region":         region,
+                        "work_type":      work_type,
+                        "base_amount":    float(base_amount),
+                        "lower_rate":     float(lower_rate),
+                        "bid_deadline":   reg_deadline.strip() or None,
+                        "open_datetime":  str(open_dt),
+                        "my_bid_amount":  float(reg_bid_amt),
+                        "my_bid_rate":    _my_bid_rate,
+                        "recommended_amt": float(res["bid_recommended"]),
+                        "mc_valid_pct":   float(res["mc_valid"] * 100),
+                        "status":         "pending",
+                        "memo":           reg_memo.strip() or None,
+                    }
+                    try:
+                        _conn_reg = get_connection(DB_PATH)
+                        upsert_my_bid(_conn_reg, _rec)
+                        _conn_reg.commit()
+                        _conn_reg.close()
+                        st.session_state["rec_saved_ok"] = (
+                            f"???ъ같 ?깅줉 ?꾨즺!  怨듦퀬踰덊샇: **{reg_notice_no.strip()}**  |  "
+                            f"?ъ같媛: **{int(reg_bid_amt):,} ??*  ?? '???낆같 ?대젰' ??뿉???뺤씤?섏꽭??"
+                        )
+                        st.session_state.pop("rec_res", None)  # 寃곌낵 ?대━???????ロ옒
+                        st.rerun()  # ?꾩껜 ?щ젋?????대젰 ??룄 媛깆떊
+                    except Exception as _reg_err:
+                        st.error(f"???깅줉 ?ㅻ쪟: {_reg_err}")
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# TAB 2 : 紐⑤뜽 ?섏떇 & ?깅뒫
+# ??????????????????????????????????????????????????????????????????????????????
+
+with tab_model:
+    st.header("?뱪 紐⑤뜽 ?꾪궎?띿쿂 & ?섏떇")
+
+    # ?? 媛쒖슂 ??????????????????????????????????????????????????????????????????
+    st.subheader("1. 紐⑺몴 蹂??(Target)")
+    st.markdown("""
+$$P_{ratio} = \\frac{\\text{?덉젙媛寃?(est\\_price)}}{\\text{湲곗큹湲덉븸 (base\\_amount)}}$$
+
+> ?섎씪?ν꽣 怨듭궗 ?낆같?먯꽌 **?덉젙媛寃?첨 湲곗큹湲덉븸**? ??긽 **0.978 ~ 1.022** 踰붿쐞??遺꾪룷?⑸땲??
+> ??鍮꾩쑉???덉륫?섎㈃ ???덉젙媛寃????섑븳湲덉븸??異붿젙?????덉뒿?덈떎.
+""")
+
+    st.subheader("2. ?쇱쿂 (Features)")
+    feat_df = pd.DataFrame({
+        "?쇱쿂": ["org_name", "region", "work_type",
+                  "log_base_amount", "open_month", "open_dow", "notice_name_len"],
+        "???: ["踰붿＜??, "踰붿＜??, "踰붿＜??,
+                  "?섏튂??, "?섏튂??, "?섏튂??, "?섏튂??],
+        "?ㅻ챸": [
+            "諛쒖＜湲곌?紐?(Label Encoding)",
+            "怨듭궗?꾩옣 吏??(Label Encoding)",
+            "二쇨났醫낅챸 (Label Encoding)",
+            "log(1 + 湲곗큹湲덉븸) ???ㅼ????뺢퇋??,
+            "媛쒖같??(1~12)",
+            "媛쒖같 ?붿씪 (0=??~ 6=??",
+            "怨듦퀬紐?湲몄씠 (?띿뒪??蹂듭옟??proxy)",
+        ],
+    })
+    st.dataframe(feat_df, use_container_width=True, hide_index=True)
+
+    st.subheader("3. ?뚭퀬由ъ쬁 ??遺꾩쐞???뚭? (Quantile Regression)")
+    st.markdown("""
+    **Gradient Boosting Regressor** (`loss="quantile"`)瑜?
+    **Q0.2 / Q0.5 / Q0.8** ??遺꾩쐞?섏뿉 ???媛곴컖 ?숈뒿?⑸땲??
+    """)
+    st.markdown("""
+<div class="formula-box">
+# 遺꾩쐞???먯떎 ?⑥닔
+L_q(y, 킹) = q 쨌 max(y - 킹, 0) + (1-q) 쨌 max(킹 - y, 0)
+
+# ?덉륫
+P?_q = GBR_q( org_name, region, work_type,
+              log_base, open_month, open_dow, name_len )
+</div>
+""", unsafe_allow_html=True)
+
+    st.subheader("4. ?덉쟾留덉쭊 (Safety Margin)")
+    st.markdown("""
+<div class="formula-box">
+# ?숈뒿 ???붿감
+residuals = y_true - P?_0.5(X_train)     # ?묒닔 = 怨쇱냼異붿젙
+
+# Q0.85 遺꾩쐞?섎? ?덉쟾留덉쭊?쇰줈 ?ъ슜
+灌_s = quantile(residuals, 0.85)
+</div>
+""", unsafe_allow_html=True)
+    st.info(f"?꾩옱 ?덉쟾留덉쭊 灌_s = **+{bundle['safety_margin']:.6f}** "
+            f"(?숈뒿 ?붿감 Q85 湲곗?)")
+
+    st.subheader("5. 異붿쿇 ?ъ같媛 怨꾩궛 ?뚯씠?꾨씪??)
+    st.markdown("""
+<div class="formula-box">
+Step 1.  P?_adj  = (Q50 + 灌_s) 횞 B           # 蹂댁닔???덉젙媛寃?異붿젙
+Step 2.  Lower  = 貫 횞 P?_adj                  # ?섑븳湲덉븸 異붿젙 (貫 = ?숈같?섑븳??
+Step 3.  Monte Carlo (n=10,000)
+           P_sim ~ Triangular(Q20쨌B, Q50쨌B, Q80쨌B)
+           Find min 灌 s.t. P(貫쨌P_sim ??bid ??P_sim) ??80%
+           where bid(灌) = 貫쨌P?_adj + 灌
+Step 4.  bid* = 貫쨌P?_adj + 灌_MC
+         bid* = max(bid*, Lower + 1)         # ?섑븳 ?댁긽 蹂댁옣
+         bid* = min(bid*, P?_adj)             # ?덇? ?댄븯 蹂댁옣
+</div>
+""", unsafe_allow_html=True)
+
+    st.subheader("6. 紐⑤뜽 ?섏씠?쇳뙆?쇰???)
+    from auctionmaster.config import (N_ESTIMATORS, MAX_DEPTH, LEARNING_RATE,
+                        SUBSAMPLE, MIN_SAMPLES_LEAF, QUANTILES)
+    hp_df = pd.DataFrame({
+        "?뚮씪誘명꽣": ["n_estimators", "max_depth", "learning_rate",
+                     "subsample", "min_samples_leaf", "quantiles"],
+        "媛?: [str(N_ESTIMATORS), str(MAX_DEPTH), str(LEARNING_RATE),
+               str(SUBSAMPLE), str(MIN_SAMPLES_LEAF), str(QUANTILES)],
+    })
+    st.dataframe(hp_df, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("7. 寃利??깅뒫")
+    col_a, col_b, col_c, col_d = st.columns(4)
+    col_a.metric("Train N", f"{stats['n_train']:,}")
+    col_b.metric("Test N",  f"{stats['n_test']:,}")
+    col_c.metric("Test MAE",  f"{stats['test_mae']:.5f}")
+    col_d.metric("Test RMSE", f"{stats['test_rmse']:.5f}")
+
+    st.caption("""
+**MAE ?댁꽍**: P_ratio ?ㅼ감 0.006 ??湲곗큹湲덉븸 3??湲곗? 짹180留뚯썝 ?섏????덉젙媛寃??덉륫 ?ㅼ감
+""")
+
+    # 遺꾩쐞??而ㅻ쾭由ъ? ?뚯씠釉?
+    coverage_note = """
+| 遺꾩쐞??| ?댁긽??而ㅻ쾭由ъ? | ?ㅼ젣 而ㅻ쾭由ъ? |
+|---|---|---|
+| Q0.20 | 20% | ~28% (蹂댁닔?? |
+| Q0.50 | 50% | ~58% |
+| Q0.80 | 80% | ~80% ??|
+"""
+    st.markdown(coverage_note)
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# TAB 3 : ?숈뒿 ?곗씠??遺꾩꽍
+# ??????????????????????????????????????????????????????????????????????????????
+
+with tab_data:
+    st.header("?뱢 ?숈뒿 ?곗씠??遺꾩꽍")
+
+    # ?? P_ratio ?덉뒪?좉렇??????????????????????????????????????????????????????
+    c_left, c_right = st.columns(2)
+
+    with c_left:
+        st.subheader("P_ratio 遺꾪룷 (?꾩껜 ?숈뒿 ?)")
+        ratios = db["ratios"]
+        fig_pr = go.Figure()
+        fig_pr.add_trace(go.Histogram(
+            x=ratios, nbinsx=60,
+            marker_color="rgba(33,150,243,0.6)",
+            marker_line=dict(color="rgba(33,150,243,0.9)", width=0.5),
+            name="P_ratio",
+        ))
+        fig_pr.add_vline(x=np.mean(ratios), line_color="red", line_dash="dash",
+                         annotation_text=f"?됯퇏 {np.mean(ratios):.4f}")
+        fig_pr.update_layout(
+            xaxis_title="P_ratio = est_price / base_amount",
+            yaxis_title="鍮덈룄",
+            height=300, margin=dict(t=20,b=40),
+            template="plotly_white", showlegend=False,
+        )
+        st.plotly_chart(fig_pr, use_container_width=True)
+
+        pr_arr = np.array(ratios)
+        st.dataframe(pd.DataFrame({
+            "?듦퀎": ["?섑뵆 ??, "?됯퇏", "以묒븰媛?, "?쒖??몄감", "理쒖넖媛?, "理쒕뙎媛?, "IQR"],
+            "媛?: [
+                f"{len(ratios):,}",
+                f"{np.mean(pr_arr):.5f}",
+                f"{np.median(pr_arr):.5f}",
+                f"{np.std(pr_arr):.5f}",
+                f"{np.min(pr_arr):.5f}",
+                f"{np.max(pr_arr):.5f}",
+                f"{np.percentile(pr_arr,75)-np.percentile(pr_arr,25):.5f}",
+            ],
+        }), use_container_width=True, hide_index=True)
+
+    with c_right:
+        st.subheader("?숈같?섑븳??遺꾪룷 (寃쎄린 吏??")
+        lr_arr = np.array(db["lr_vals"])
+        fig_lr = go.Figure()
+        fig_lr.add_trace(go.Histogram(
+            x=lr_arr, nbinsx=50,
+            marker_color="rgba(76,175,80,0.6)",
+            marker_line=dict(color="rgba(76,175,80,0.9)", width=0.5),
+        ))
+        fig_lr.add_vline(x=np.mean(lr_arr), line_color="red", line_dash="dash",
+                         annotation_text=f"?됯퇏 {np.mean(lr_arr):.3f}%")
+        fig_lr.update_layout(
+            xaxis_title="?숈같?섑븳??(%)",
+            yaxis_title="鍮덈룄",
+            height=300, margin=dict(t=20,b=40),
+            template="plotly_white", showlegend=False,
+        )
+        st.plotly_chart(fig_lr, use_container_width=True)
+
+        st.dataframe(pd.DataFrame({
+            "?듦퀎": ["?섑뵆 ??, "?됯퇏", "以묒븰媛?, "理쒖넖媛?, "理쒕뙎媛?],
+            "媛?: [
+                f"{len(lr_arr):,}",
+                f"{np.mean(lr_arr):.3f} %",
+                f"{np.median(lr_arr):.3f} %",
+                f"{np.min(lr_arr):.3f} %",
+                f"{np.max(lr_arr):.3f} %",
+            ],
+        }), use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # ?? P_ratio ?쒓퀎??????????????????????????????????????????????????????????
+    st.subheader("P_ratio ?쒓퀎??(寃쎄린 吏???숈뒿 ?곗씠??")
+    ts_rows = db["ts_rows"]
+    if ts_rows:
+        ts_df = pd.DataFrame(ts_rows, columns=["open_datetime", "P_ratio"])
+        ts_df["open_datetime"] = pd.to_datetime(ts_df["open_datetime"], errors="coerce")
+        ts_df = ts_df.dropna(subset=["open_datetime"]).sort_values("open_datetime")
+
+        fig_ts = go.Figure()
+        fig_ts.add_trace(go.Scatter(
+            x=ts_df["open_datetime"], y=ts_df["P_ratio"],
+            mode="markers", name="P_ratio",
+            marker=dict(size=5, color="rgba(33,150,243,0.6)"),
+        ))
+        fig_ts.add_hline(y=ts_df["P_ratio"].mean(), line_color="red",
+                          line_dash="dash",
+                          annotation_text=f"?됯퇏 {ts_df['P_ratio'].mean():.4f}")
+        fig_ts.update_layout(
+            xaxis_title="媛쒖같?쇱떆",
+            yaxis_title="P_ratio",
+            height=300, margin=dict(t=20,b=40),
+            template="plotly_white",
+        )
+        st.plotly_chart(fig_ts, use_container_width=True)
+    else:
+        st.info("?쒓퀎???곗씠???놁쓬")
+
+    st.divider()
+
+    # ?? ?ъ같瑜?& gap 遺꾩꽍 ?????????????????????????????????????????????????????
+    ba = load_bid_analysis()
+
+    st.subheader("?뱤 ?ъ같瑜?遺꾩꽍")
+    st.caption(f"?숈같?ъ쓽 ?ъ같湲덉븸 첨 ?덉젙媛寃?횞 100 | "
+               f"珥?{len(ba['bid_rates']):,}嫄?| "
+               f"gap ?곗씠?? {len(ba['gaps']):,}嫄?)
+
+    c_br, c_gap = st.columns(2)
+
+    with c_br:
+        st.markdown("**?ъ같瑜?遺꾪룷**")
+        br_arr = np.array(ba["bid_rates"])
+        if len(br_arr) > 0:
+            fig_br = go.Figure()
+            fig_br.add_trace(go.Histogram(
+                x=br_arr, nbinsx=60,
+                marker_color="rgba(156,39,176,0.55)",
+                marker_line=dict(color="rgba(156,39,176,0.85)", width=0.5),
+            ))
+            fig_br.add_vline(x=float(np.mean(br_arr)), line_color="red",
+                             line_dash="dash",
+                             annotation_text=f"?됯퇏 {np.mean(br_arr):.2f}%")
+            fig_br.add_vline(x=float(np.median(br_arr)), line_color="orange",
+                             line_dash="dot",
+                             annotation_text=f"以묒븰 {np.median(br_arr):.2f}%")
+            fig_br.update_layout(
+                xaxis_title="?ъ같瑜?(%)",
+                yaxis_title="鍮덈룄",
+                height=290, margin=dict(t=20, b=40),
+                template="plotly_white", showlegend=False,
+            )
+            st.plotly_chart(fig_br, use_container_width=True)
+            st.dataframe(pd.DataFrame({
+                "?듦퀎": ["?섑뵆 ??, "?됯퇏", "以묒븰媛?, "?쒖??몄감", "理쒖넖媛?, "理쒕뙎媛?],
+                "媛?: [
+                    f"{len(br_arr):,}",
+                    f"{np.mean(br_arr):.4f} %",
+                    f"{np.median(br_arr):.4f} %",
+                    f"{np.std(br_arr):.4f} %",
+                    f"{np.min(br_arr):.4f} %",
+                    f"{np.max(br_arr):.4f} %",
+                ],
+            }), use_container_width=True, hide_index=True)
+        else:
+            st.info("?ъ같瑜??곗씠???놁쓬")
+
+    with c_gap:
+        st.markdown("**gap 遺꾪룷** (?ъ같瑜????숈같?섑븳??")
+        gap_arr = np.array(ba["gaps"])
+        if len(gap_arr) > 0:
+            fig_gap = go.Figure()
+            fig_gap.add_trace(go.Histogram(
+                x=gap_arr, nbinsx=60,
+                marker_color="rgba(255,152,0,0.55)",
+                marker_line=dict(color="rgba(255,152,0,0.85)", width=0.5),
+            ))
+            fig_gap.add_vline(x=0, line_color="red", line_dash="dash",
+                              annotation_text="?섑븳???ъ같瑜?)
+            fig_gap.add_vline(x=float(np.mean(gap_arr)), line_color="green",
+                              line_dash="dot",
+                              annotation_text=f"?됯퇏 {np.mean(gap_arr):+.3f}%p")
+            fig_gap.update_layout(
+                xaxis_title="gap = ?ъ같瑜????숈같?섑븳??(%p)",
+                yaxis_title="鍮덈룄",
+                height=290, margin=dict(t=20, b=40),
+                template="plotly_white", showlegend=False,
+            )
+            st.plotly_chart(fig_gap, use_container_width=True)
+            pct_above = float(np.mean(gap_arr > 0)) * 100
+            st.dataframe(pd.DataFrame({
+                "?듦퀎": ["?섑뵆 ??, "?됯퇏 gap", "以묒븰 gap", "?쒖??몄감", "?섑븳 珥덇낵??],
+                "媛?: [
+                    f"{len(gap_arr):,}",
+                    f"{np.mean(gap_arr):+.4f} %p",
+                    f"{np.median(gap_arr):+.4f} %p",
+                    f"{np.std(gap_arr):.4f} %p",
+                    f"{pct_above:.1f} %",
+                ],
+            }), use_container_width=True, hide_index=True)
+        else:
+            st.info("gap ?곗씠???놁쓬")
+
+    st.divider()
+
+    # ?? 李멸??낆껜??/ 寃쎌웳瑜???????????????????????????????????????????????????
+    st.subheader("?뫁 李멸??낆껜??(寃쎌웳瑜? 遺꾪룷")
+    bid_arr = np.array(ba["bidders"])
+    if len(bid_arr) > 0:
+        c_bl, c_br2 = st.columns([3, 1])
+        with c_bl:
+            bid_clip = bid_arr[bid_arr <= 200]
+            fig_bid = go.Figure()
+            fig_bid.add_trace(go.Histogram(
+                x=bid_clip, nbinsx=50,
+                marker_color="rgba(0,150,136,0.55)",
+                marker_line=dict(color="rgba(0,150,136,0.85)", width=0.5),
+            ))
+            fig_bid.add_vline(x=float(np.median(bid_arr)), line_color="red",
+                              line_dash="dash",
+                              annotation_text=f"以묒븰 {int(np.median(bid_arr))}媛쒖궗")
+            fig_bid.update_layout(
+                xaxis_title="李멸??낆껜??(0~200媛쒖궗 ?쒖떆)",
+                yaxis_title="鍮덈룄",
+                height=270, margin=dict(t=20, b=40),
+                template="plotly_white", showlegend=False,
+            )
+            st.plotly_chart(fig_bid, use_container_width=True)
+        with c_br2:
+            st.dataframe(pd.DataFrame({
+                "?듦퀎": ["?섑뵆 ??, "?됯퇏", "以묒븰媛?, "理쒖넖媛?, "理쒕뙎媛?, "??00 鍮꾩쑉"],
+                "媛?: [
+                    f"{len(bid_arr):,}",
+                    f"{np.mean(bid_arr):.1f}媛쒖궗",
+                    f"{int(np.median(bid_arr))}媛쒖궗",
+                    f"{int(np.min(bid_arr))}媛쒖궗",
+                    f"{int(np.max(bid_arr))}媛쒖궗",
+                    f"{float(np.mean(bid_arr<=200))*100:.1f}%",
+                ],
+            }), use_container_width=True, hide_index=True)
+    else:
+        st.info("李멸??낆껜???곗씠???놁쓬")
+
+    st.divider()
+
+    # ?? ?붾퀎 ?ъ같瑜?異붿씠 (寃쎄린) ??????????????????????????????????????????????
+    st.subheader("?뱟 ?붾퀎 ?ъ같瑜?異붿씠 (寃쎄린 吏??")
+    monthly_br = ba["monthly_br"]
+    if monthly_br:
+        mbr_df = pd.DataFrame(monthly_br,
+                              columns=["??, "嫄댁닔", "?됯퇏?ъ같瑜?, "理쒖냼?ъ같瑜?, "理쒕??ъ같瑜?])
+        fig_mbr = go.Figure()
+        fig_mbr.add_trace(go.Bar(
+            x=mbr_df["??], y=mbr_df["嫄댁닔"],
+            name="嫄댁닔",
+            marker_color="rgba(156,39,176,0.2)",
+            yaxis="y2",
+        ))
+        fig_mbr.add_trace(go.Scatter(
+            x=list(mbr_df["??]) + list(mbr_df["??])[::-1],
+            y=list(mbr_df["理쒕??ъ같瑜?]) + list(mbr_df["理쒖냼?ъ같瑜?])[::-1],
+            fill="toself",
+            fillcolor="rgba(156,39,176,0.08)",
+            line=dict(color="rgba(0,0,0,0)"),
+            name="?ъ같瑜?踰붿쐞",
+        ))
+        fig_mbr.add_trace(go.Scatter(
+            x=mbr_df["??], y=mbr_df["?됯퇏?ъ같瑜?],
+            mode="lines+markers", name="?됯퇏 ?ъ같瑜?,
+            line=dict(color="#7b1fa2", width=2.5),
+            marker=dict(size=7),
+        ))
+        if len(ba["bid_rates"]) > 0:
+            overall_mean = float(np.mean(np.array(ba["bid_rates"])))
+            fig_mbr.add_hline(
+                y=overall_mean, line_color="red", line_dash="dash",
+                annotation_text=f"?꾩껜?됯퇏 {overall_mean:.2f}%")
+        fig_mbr.update_layout(
+            xaxis_title="??,
+            yaxis=dict(title="?ъ같瑜?(%)", tickformat=".2f"),
+            yaxis2=dict(title="嫄댁닔", overlaying="y", side="right",
+                        showgrid=False, zeroline=False),
+            height=320, margin=dict(t=40, b=40),
+            template="plotly_white",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                        xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_mbr, use_container_width=True)
+    else:
+        st.info("?붾퀎 ?ъ같瑜??곗씠???놁쓬")
+
+    st.divider()
+
+    # ?? ?곗씠???섏쭛 ?먮쫫 ??????????????????????????????????????????????????????
+    st.subheader("?곗씠???섏쭛 ?뚯씠?꾨씪??)
+    st.markdown("""
+| ?④퀎 | ?섏쭛 諛⑸쾿 | ?섏쭛 ?댁슜 | ?꾪솴 |
+|---|---|---|---|
+| Step 1 | `getOpengResultListInfoCnstwk` API | 媛쒖같寃곌낵 (怨듦퀬踰덊샇, 湲곌?紐? ?숈같湲덉븸) | ??14,355嫄?|
+| Step 2a | `getOpengResultListInfoCnstwkPreparPcDetail` API | **?덉젙媛寃?+ ?덈퉬媛寃?15醫?* (2023-01 ?쒖젙) | ??~992嫄?|
+| Step 2b | **opengCorpInfo ??궛** (API 遺덉슂) | est_price = ?ъ같湲덉븸 첨 (?ъ같瑜졗?00) | ??**12,905嫄?異붽?** |
+| Step 3 | `getScsbidListSttusCnstwk` API | ?숈같?뺣낫 (?숈같湲덉븸, 李멸??낆껜?? | ??15,274嫄?|
+| Step 4 | `getBidPblancListInfoCnstwk` API | ?낆같怨듦퀬 (吏?? ?낆쥌, ?섑븳?? 湲곗큹湲덉븸) | ??16,377嫄?|
+
+> **?꾪솴**: Step 2b ??궛?쇰줈 est_price 蹂댁쑀 ?덉퐫?쒓? **992 ??13,897嫄?*?쇰줈 ?뺣?.
+> ?? `base_amount` ?섏쭛? API 蹂듦뎄 ??`base_amount_watcher.py`媛 ?먮룞 吏꾪뻾?⑸땲??
+> (P_ratio ?숈뒿???꾪빐??base_amount???꾩슂 ???꾩옱 ?숈뒿 媛???섑뵆 ??988嫄?
+""")
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# TAB 4 : 湲곌컙蹂??ы븰??
+# ??????????????????????????????????????????????????????????????????????????????
+
+with tab_retrain:
+    st.header("?숋툘 湲곌컙蹂??ы븰??)
+    st.markdown("""
+?숈뒿???ъ슜???곗씠?곗쓽 **?좎쭨 踰붿쐞**? **吏??/ ?낆쥌 ?꾪꽣**瑜??ㅼ젙?섍퀬,
+?대떦 湲곌컙???곗씠?곕줈 ??紐⑤뜽???숈뒿?????깅뒫??鍮꾧탳??蹂댁꽭??
+
+> ?뮕 理쒓렐 湲곌컙 ?곗씠?곕쭔 ?ъ슜?섎㈃ 理쒖떊 ?낆같 ?⑦꽩??????諛섏쁺?????덉뒿?덈떎.
+> ?숈뒿 寃곌낵??**?꾩떆 紐⑤뜽**????λ릺硫? 鍮꾧탳 ??"?곸슜" 踰꾪듉?쇰줈 援먯껜?⑸땲??
+""")
+
+    # ?? ?숈뒿 媛???곗씠???꾪솴 ?????????????????????????????????????????????????
+    td = load_trainable_detail()
+    mn_dt  = td["min_dt"]
+    mx_dt  = td["max_dt"]
+    tot_tr = td["total"]
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("?숈뒿 媛???꾩껜", f"{tot_tr:,} 嫄?)
+    c2.metric("理쒖큹 媛쒖같??, (mn_dt or "?")[:10])
+    c3.metric("理쒓렐 媛쒖같??, (mx_dt or "?")[:10])
+
+    # ?? ?붾퀎 P_ratio 異붿씠 李⑦듃 ????????????????????????????????????????????????
+    if td["monthly"]:
+        m_df = pd.DataFrame(td["monthly"],
+                            columns=["??, "嫄댁닔", "?됯퇏PR", "理쒖냼PR", "理쒕?PR"])
+
+        fig_m = go.Figure()
+        # 諛곌꼍 諛? 嫄댁닔 (?ㅻⅨ履?異?
+        fig_m.add_trace(go.Bar(
+            x=m_df["??], y=m_df["嫄댁닔"],
+            name="嫄댁닔",
+            marker_color="rgba(33,150,243,0.25)",
+            yaxis="y2",
+        ))
+        # 理쒖넖媛?~ 理쒕뙎媛?踰붿쐞 ?뚯쁺
+        fig_m.add_trace(go.Scatter(
+            x=list(m_df["??]) + list(m_df["??])[::-1],
+            y=list(m_df["理쒕?PR"]) + list(m_df["理쒖냼PR"])[::-1],
+            fill="toself",
+            fillcolor="rgba(229,57,53,0.08)",
+            line=dict(color="rgba(0,0,0,0)"),
+            name="P_ratio 踰붿쐞",
+            showlegend=True,
+        ))
+        # ?됯퇏 P_ratio ??
+        fig_m.add_trace(go.Scatter(
+            x=m_df["??], y=m_df["?됯퇏PR"],
+            mode="lines+markers", name="?됯퇏 P_ratio",
+            line=dict(color="#e53935", width=2.5),
+            marker=dict(size=8, symbol="circle"),
+        ))
+
+        fig_m.update_layout(
+            title="?붾퀎 P_ratio ?됯퇏 異붿씠 & ?숈뒿 嫄댁닔",
+            xaxis_title="??,
+            yaxis=dict(title="P_ratio", tickformat=".4f"),
+            yaxis2=dict(title="嫄댁닔", overlaying="y", side="right",
+                        showgrid=False, zeroline=False),
+            height=340, margin=dict(t=50, b=40),
+            template="plotly_white",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                        xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_m, use_container_width=True)
+    else:
+        st.info("?붾퀎 ?곗씠???놁쓬 ??DB???숈뒿 媛???덉퐫?쒓? ?놁뒿?덈떎.")
+
+    st.divider()
+
+    # ?? ?ы븰???뚮씪誘명꽣 ?ㅼ젙 ??????????????????????????????????????????????????
+    st.subheader("?뱟 ?숈뒿 湲곌컙 & ?꾪꽣 ?ㅼ젙")
+
+    default_start = date_cls.fromisoformat((mn_dt or "2023-01-01")[:10])
+    default_end   = date_cls.fromisoformat((mx_dt or "2023-01-31")[:10])
+
+    c_s, c_e = st.columns(2)
+    with c_s:
+        rt_start = st.date_input(
+            "?숈뒿 ?쒖옉??,
+            value=default_start,
+            min_value=default_start,
+            max_value=default_end,
+            key="rt_start",
+        )
+    with c_e:
+        rt_end = st.date_input(
+            "?숈뒿 醫낅즺??,
+            value=default_end,
+            min_value=default_start,
+            max_value=default_end,
+            key="rt_end",
+        )
+
+    c_r, c_w = st.columns(2)
+    with c_r:
+        rt_regions = st.multiselect(
+            "吏???꾪꽣 (鍮꾩썙?먮㈃ ?꾩껜)",
+            options=db["regions"],
+            default=[r for r in ["寃쎄린"] if r in db["regions"]],
+            key="rt_regions",
+            help="?좏깮??吏???ㅼ썙?쒕줈 LIKE 寃?됲빀?덈떎.",
+        )
+    with c_w:
+        rt_work_types = st.multiselect(
+            "?낆쥌 ?꾪꽣 (鍮꾩썙?먮㈃ ?꾩껜)",
+            options=db["work_types"],
+            default=[],
+            key="rt_work_types",
+        )
+
+    # ?? ?덉긽 嫄댁닔 誘몃━蹂닿린 ????????????????????????????????????????????????????
+    def _preview_count(ds, de, regions, work_types):
+        _conn = sqlite3.connect(DB_PATH)
+        _c    = _conn.cursor()
+        conds = [
+            "base_amount > 0", "est_price > 0",
+            "open_datetime >= ?", "open_datetime <= ?",
+        ]
+        args = [str(ds), str(de) + " 23:59:59"]
+        if regions:
+            conds.append("(" + " OR ".join(["region LIKE ?"] * len(regions)) + ")")
+            args.extend(f"%{r}%" for r in regions)
+        if work_types:
+            conds.append("(" + " OR ".join(["work_type LIKE ?"] * len(work_types)) + ")")
+            args.extend(f"%{w}%" for w in work_types)
+        sql2 = "SELECT COUNT(*) FROM tenders WHERE " + " AND ".join(conds)
+        n2 = _c.execute(sql2, args).fetchone()[0]
+        _conn.close()
+        return n2
+
+    preview_n = _preview_count(rt_start, rt_end, rt_regions, rt_work_types)
+
+    c_prev, c_btn = st.columns([3, 1])
+    with c_prev:
+        if preview_n < 30:
+            st.metric("?덉긽 ?숈뒿 嫄댁닔", f"{preview_n:,} 嫄?,
+                      delta="???곗씠??遺議?(30嫄?誘몃쭔?대㈃ 紐⑤뜽 ?좊ː????쓬)",
+                      delta_color="inverse")
+        else:
+            st.metric("?덉긽 ?숈뒿 嫄댁닔", f"{preview_n:,} 嫄?,
+                      delta=f"?숈뒿 媛?? (?꾩껜??{preview_n/max(tot_tr,1)*100:.0f}%)")
+    with c_btn:
+        st.write("")  # ?섏쭅 ?뺣젹??怨듬갚
+        retrain_btn = st.button(
+            "?봽 ?ы븰???쒖옉",
+            type="primary",
+            disabled=(preview_n < 5),
+            use_container_width=True,
+            key="retrain_btn",
+        )
+
+    # ?? ?ы븰???ㅽ뻾 ???????????????????????????????????????????????????????????
+    if retrain_btn:
+        with st.spinner(f"紐⑤뜽 ?숈뒿 以???({preview_n}嫄? ??5~30珥??뚯슂)"):
+            try:
+                from auctionmaster.train import run_train
+                new_bundle = run_train(
+                    db_path=DB_PATH,
+                    model_path=TEMP_MODEL_PATH,
+                    filter_regions=rt_regions or [],
+                    filter_work_types=rt_work_types or [],
+                    date_start=str(rt_start),
+                    date_end=str(rt_end),
+                )
+                if new_bundle:
+                    st.session_state["retrain_bundle"]  = new_bundle
+                    st.session_state["retrain_done"]    = True
+                    st.session_state["retrain_regions"] = rt_regions
+                    st.session_state["retrain_start"]   = str(rt_start)
+                    st.session_state["retrain_end"]     = str(rt_end)
+                    st.success("???ы븰???꾨즺! ?꾨옒?먯꽌 ?깅뒫??鍮꾧탳?섏꽭??")
+                else:
+                    st.error("???ы븰???ㅽ뙣: ?좏슚???숈뒿 ?곗씠?곌? ?놁뒿?덈떎.")
+            except Exception as _exc:
+                st.error(f"???ы븰???ㅻ쪟: {_exc}")
+
+    # ?? 寃곌낵 鍮꾧탳 ?????????????????????????????????????????????????????????????
+    if st.session_state.get("retrain_done") and "retrain_bundle" in st.session_state:
+        new_b = st.session_state["retrain_bundle"]
+        new_s = new_b["train_stats"]
+
+        st.divider()
+        st.subheader("?뱤 紐⑤뜽 ?깅뒫 鍮꾧탳")
+
+        col_old, col_sep, col_new = st.columns([5, 1, 5])
+
+        with col_old:
+            st.markdown("#### ?뵷 ?꾩옱 ?곸슜 紐⑤뜽")
+            st.metric("?숈뒿 嫄댁닔", f"{stats['n_train']:,}")
+            st.metric("寃利?嫄댁닔", f"{stats['n_test']:,}")
+            if "test_mae" in stats:
+                st.metric("MAE",  f"{stats['test_mae']:.5f}")
+                st.metric("RMSE", f"{stats['test_rmse']:.5f}")
+            if "sim_valid_rate" in stats:
+                st.metric("紐⑥쓽 ?좏슚??, f"{stats['sim_valid_rate']*100:.1f} %")
+            st.metric("?덉쟾留덉쭊 灌_s", f"{bundle.get('safety_margin',0):+.6f}")
+            _td = bundle.get("train_date","?")[:10]
+            _fr = bundle.get("filter_regions") or ["?꾩껜"]
+            _ds = bundle.get("date_start"); _de = bundle.get("date_end")
+            st.caption(f"?숈뒿?? {_td}")
+            st.caption(f"吏?? {', '.join(_fr)}")
+            if _ds or _de:
+                st.caption(f"湲곌컙: {_ds or '?꾩껜'} ~ {_de or '?꾩껜'}")
+
+        with col_sep:
+            st.markdown("<div style='text-align:center; font-size:2rem; padding-top:80px'>??/div>",
+                        unsafe_allow_html=True)
+
+        with col_new:
+            st.markdown("#### ?윟 ?좉퇋 紐⑤뜽 (?ы븰??")
+            n_diff = new_s["n_train"] - stats.get("n_train", new_s["n_train"])
+            st.metric("?숈뒿 嫄댁닔", f"{new_s['n_train']:,}",
+                      delta=f"{n_diff:+,}")
+            st.metric("寃利?嫄댁닔", f"{new_s['n_test']:,}")
+            if "test_mae" in new_s:
+                mae_d = new_s["test_mae"] - stats.get("test_mae", new_s["test_mae"])
+                st.metric("MAE",  f"{new_s['test_mae']:.5f}",
+                          delta=f"{mae_d:+.5f}", delta_color="inverse")
+                rmse_d = new_s["test_rmse"] - stats.get("test_rmse", new_s["test_rmse"])
+                st.metric("RMSE", f"{new_s['test_rmse']:.5f}",
+                          delta=f"{rmse_d:+.5f}", delta_color="inverse")
+            if "sim_valid_rate" in new_s:
+                vr_d = (new_s["sim_valid_rate"] - stats.get("sim_valid_rate",
+                        new_s["sim_valid_rate"])) * 100
+                st.metric("紐⑥쓽 ?좏슚??, f"{new_s['sim_valid_rate']*100:.1f} %",
+                          delta=f"{vr_d:+.1f}%")
+            new_sm = new_b.get("safety_margin", 0)
+            sm_d   = new_sm - bundle.get("safety_margin", 0)
+            st.metric("?덉쟾留덉쭊 灌_s", f"{new_sm:+.6f}",
+                      delta=f"{sm_d:+.6f}", delta_color="off")
+            _nfr = st.session_state.get("retrain_regions") or ["?꾩껜"]
+            st.caption(f"?숈뒿?? {datetime.now().strftime('%Y-%m-%d')}")
+            st.caption(f"吏?? {', '.join(_nfr) if _nfr else '?꾩껜'}")
+            st.caption(f"湲곌컙: {st.session_state.get('retrain_start','?')} "
+                       f"~ {st.session_state.get('retrain_end','?')}")
+
+        # ?? P_ratio 遺꾪룷 鍮꾧탳 李⑦듃 ????????????????????????????????????????????
+        st.divider()
+        st.subheader("?뱣 P_ratio 遺꾪룷 鍮꾧탳")
+
+        # ?꾩옱 紐⑤뜽 ?숈뒿 ?곗씠??P_ratio (db["ratios"] = ?꾩껜, ts_rows = 寃쎄린)
+        old_ratios = np.array(db["ratios"])
+
+        # ?좉퇋 紐⑤뜽 ?숈뒿 ?곗씠??P_ratio: ?ㅼ젣濡??ъ슜???덉퐫?쒕? DB?먯꽌 ?ㅼ떆 ?쎄린
+        _conn3 = sqlite3.connect(DB_PATH)
+        _c3    = _conn3.cursor()
+        _conds = ["base_amount>0","est_price>0",
+                  "open_datetime >= ?", "open_datetime <= ?"]
+        _args  = [st.session_state.get("retrain_start","2000-01-01"),
+                  st.session_state.get("retrain_end","2099-12-31") + " 23:59:59"]
+        _rr    = st.session_state.get("retrain_regions") or []
+        _ww    = new_b.get("filter_work_types") or []
+        if _rr:
+            _conds.append("(" + " OR ".join(["region LIKE ?"] * len(_rr)) + ")")
+            _args.extend(f"%{r}%" for r in _rr)
+        if _ww:
+            _conds.append("(" + " OR ".join(["work_type LIKE ?"] * len(_ww)) + ")")
+            _args.extend(f"%{w}%" for w in _ww)
+        _c3.execute(
+            "SELECT CAST(est_price AS REAL)/base_amount FROM tenders WHERE "
+            + " AND ".join(_conds), _args
+        )
+        new_ratios = np.array([r[0] for r in _c3.fetchall() if r[0]])
+        _conn3.close()
+
+        fig_cmp = go.Figure()
+        fig_cmp.add_trace(go.Histogram(
+            x=old_ratios, nbinsx=60, name="?꾩옱 紐⑤뜽 ?곗씠??,
+            marker_color="rgba(33,150,243,0.45)",
+            marker_line=dict(color="rgba(33,150,243,0.8)", width=0.5),
+            opacity=0.75,
+        ))
+        if len(new_ratios) > 0:
+            fig_cmp.add_trace(go.Histogram(
+                x=new_ratios, nbinsx=60, name="?좉퇋 紐⑤뜽 ?곗씠??,
+                marker_color="rgba(76,175,80,0.45)",
+                marker_line=dict(color="rgba(76,175,80,0.8)", width=0.5),
+                opacity=0.75,
+            ))
+            fig_cmp.add_vline(x=float(np.mean(new_ratios)), line_color="#388e3c",
+                              line_dash="dash",
+                              annotation_text=f"?좉퇋 ?됯퇏 {np.mean(new_ratios):.4f}",
+                              annotation_font_color="#388e3c")
+        fig_cmp.add_vline(x=float(np.mean(old_ratios)), line_color="#1565c0",
+                          line_dash="dot",
+                          annotation_text=f"?꾩옱 ?됯퇏 {np.mean(old_ratios):.4f}",
+                          annotation_font_color="#1565c0")
+        fig_cmp.update_layout(
+            barmode="overlay",
+            xaxis_title="P_ratio = est_price / base_amount",
+            yaxis_title="鍮덈룄",
+            height=300, margin=dict(t=30,b=40),
+            template="plotly_white",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02),
+        )
+        st.plotly_chart(fig_cmp, use_container_width=True)
+
+        # ?? ?곸슜 / 痍⑥냼 踰꾪듉 ??????????????????????????????????????????????????
+        st.divider()
+        c_apply, c_cancel = st.columns(2)
+        with c_apply:
+            apply_btn = st.button(
+                "???좉퇋 紐⑤뜽???꾩옱 紐⑤뜽濡??곸슜",
+                type="primary",
+                use_container_width=True,
+                key="apply_btn",
+            )
+        with c_cancel:
+            cancel_btn = st.button(
+                "??痍⑥냼 (寃곌낵 踰꾨━湲?",
+                use_container_width=True,
+                key="cancel_btn",
+            )
+
+        if apply_btn:
+            if Path(TEMP_MODEL_PATH).exists():
+                shutil.copy(TEMP_MODEL_PATH, MODEL_PATH)
+                # 罹먯떆 珥덇린?????ㅼ쓬 ?뚮뜑留곸뿉????紐⑤뜽 濡쒕뱶
+                load_model.clear()
+                load_db_stats.clear()
+                load_trainable_detail.clear()
+                for key in ["retrain_bundle","retrain_done",
+                            "retrain_regions","retrain_start","retrain_end"]:
+                    st.session_state.pop(key, None)
+                st.success("??紐⑤뜽??援먯껜?섏뿀?듬땲?? ?ъ씠?쒕컮 吏?쒓? ?먮룞?쇰줈 媛깆떊?⑸땲??")
+                st.rerun()
+            else:
+                st.error("?꾩떆 紐⑤뜽 ?뚯씪??李얠쓣 ???놁뒿?덈떎. ?ы븰?듭쓣 ?ㅼ떆 ?쒕룄?섏꽭??")
+
+        if cancel_btn:
+            for key in ["retrain_bundle","retrain_done",
+                        "retrain_regions","retrain_start","retrain_end"]:
+                st.session_state.pop(key, None)
+            st.rerun()
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# TAB 6 : ???낆같 ?대젰
+# ??????????????????????????????????????????????????????????????????????????????
+
+with tab_mybids:
+    st.header("?뱥 ???낆같 ?대젰")
+
+    # ?? ?곗씠??濡쒕뱶 ???????????????????????????????????????????????????????????
+    _conn_mb = get_connection(DB_PATH)
+    _my_all  = get_my_bids(_conn_mb)
+    _conn_mb.close()
+
+    if not _my_all:
+        st.info("?꾩쭅 ?깅줉???ъ같 ?대젰???놁뒿?덈떎.  \n"
+                "**?렞 ?낆같媛 異붿쿇** ??뿉??異붿쿇媛 怨꾩궛 ???섎떒 '?ъ같 ?깅줉' ?쇱쓣 ?ъ슜?섏꽭??")
+    else:
+        # ?? ?붿빟 ?듦퀎 ?????????????????????????????????????????????????????????
+        _total     = len(_my_all)
+        _won       = sum(1 for b in _my_all if b["status"] == "won")
+        _lost      = sum(1 for b in _my_all if b["status"] == "lost")
+        _pending   = sum(1 for b in _my_all if b["status"] == "pending")
+        _invalid   = sum(1 for b in _my_all if b["status"] == "invalid")
+        _win_rate  = (_won / (_won + _lost) * 100) if (_won + _lost) > 0 else 0
+        _total_amt = sum(b["my_bid_amount"] for b in _my_all if b.get("my_bid_amount"))
+
+        mb_c1, mb_c2, mb_c3, mb_c4, mb_c5 = st.columns(5)
+        mb_c1.metric("珥??ъ같 嫄댁닔", f"{_total}嫄?)
+        mb_c2.metric("?숈같", f"{_won}嫄?,
+                     delta=f"?밸쪧 {_win_rate:.1f}%",
+                     delta_color="normal" if _won > 0 else "off")
+        mb_c3.metric("誘몃굺李?, f"{_lost}嫄?)
+        mb_c4.metric("?湲곗쨷", f"{_pending}嫄?)
+        mb_c5.metric("?ъ같 珥앹븸", f"{_total_amt/1e6:.1f}M" if _total_amt else "-")
+
+        st.divider()
+
+        # ?? ?곹깭蹂????????????????????????????????????????????????????????????
+        status_order = {
+            "pending": ("???湲곗쨷", "#1565c0"),
+            "won":     ("?룇 ?숈같",   "#2e7d32"),
+            "lost":    ("??誘몃굺李?, "#c62828"),
+            "invalid": ("?좑툘 ?좎같",  "#e65100"),
+        }
+
+        filter_status = st.radio(
+            "?꾪꽣",
+            options=["?꾩껜"] + list(status_order.keys()),
+            format_func=lambda x: "?뱥 ?꾩껜" if x == "?꾩껜" else status_order[x][0],
+            horizontal=True,
+        )
+
+        _filtered = (
+            _my_all if filter_status == "?꾩껜"
+            else [b for b in _my_all if b["status"] == filter_status]
+        )
+
+        if not _filtered:
+            st.info("?대떦 ?곹깭???ъ같 ?대젰???놁뒿?덈떎.")
+        else:
+            # ?? ?대젰 ?뚯씠釉????????????????????????????????????????????????????
+            _tbl_rows = []
+            for b in _filtered:
+                _tbl_rows.append({
+                    "?곹깭":           status_order.get(b["status"], ("?", "#888"))[0],
+                    "怨듦퀬踰덊샇":       b["notice_no"],
+                    "怨듦퀬紐?:         (b.get("notice_name") or "")[:30],
+                    "湲곌?":           b.get("org_name") or "-",
+                    "湲곗큹湲덉븸(留뚯썝)": f"{int(b['base_amount']/10000):,}" if b.get("base_amount") else "-",
+                    "???ъ같媛":      f"{int(b['my_bid_amount']):,}" if b.get("my_bid_amount") else "-",
+                    "?ъ같??%)":      f"{b['my_bid_rate']:.3f}" if b.get("my_bid_rate") else "-",
+                    "異붿쿇媛":         f"{int(b['recommended_amt']):,}" if b.get("recommended_amt") else "-",
+                    "MC?좏슚??%)":    f"{b['mc_valid_pct']:.1f}" if b.get("mc_valid_pct") else "-",
+                    "媛쒖같?덉젙":       (b.get("open_datetime") or "")[:16],
+                    "?ㅼ젣?숈같媛":     f"{int(b['actual_win_amt']):,}" if b.get("actual_win_amt") else "-",
+                    "硫붾え":           b.get("memo") or "",
+                })
+
+            _df_mb = pd.DataFrame(_tbl_rows)
+
+            # ?? ?묒? ?ㅼ슫濡쒕뱶 (?レ옄 ?먮낯媛??ъ슜 ??肄ㅻ쭏 源⑥쭚 諛⑹?) ?????????????
+            import io as _io
+            _xl_rows = []
+            for b in _filtered:
+                _xl_rows.append({
+                    "?곹깭":        status_order.get(b["status"], ("?", "#888"))[0],
+                    "怨듦퀬踰덊샇":    b.get("notice_no") or "",
+                    "怨듦퀬紐?:      b.get("notice_name") or "",
+                    "湲곌?":        b.get("org_name") or "",
+                    "湲곗큹湲덉븸(??": int(b["base_amount"]) if b.get("base_amount") else None,
+                    "???ъ같媛(??": int(b["my_bid_amount"]) if b.get("my_bid_amount") else None,
+                    "?ъ같??%)":   round(b["my_bid_rate"], 5) if b.get("my_bid_rate") else None,
+                    "異붿쿇媛(??":  int(b["recommended_amt"]) if b.get("recommended_amt") else None,
+                    "MC?좏슚??%)": round(b["mc_valid_pct"], 2) if b.get("mc_valid_pct") else None,
+                    "媛쒖같?덉젙":    (b.get("open_datetime") or "")[:16],
+                    "?낆같留덇컧":    b.get("bid_deadline") or "",
+                    "?ㅼ젣?숈같媛(??": int(b["actual_win_amt"]) if b.get("actual_win_amt") else None,
+                    "?닿??숈같":    bool(b.get("is_my_win", 0)),
+                    "硫붾え":        b.get("memo") or "",
+                })
+            _xl_buf = _io.BytesIO()
+            pd.DataFrame(_xl_rows).to_excel(_xl_buf, index=False, engine="openpyxl")
+
+            _mb_hdr, _mb_dl = st.columns([5, 1])
+            with _mb_hdr:
+                st.caption(f"珥?{len(_filtered)}嫄?)
+            with _mb_dl:
+                st.download_button(
+                    "?뱿 ?묒?",
+                    data=_xl_buf.getvalue(),
+                    file_name=f"my_bids_{date_cls.today()}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            st.dataframe(_df_mb, use_container_width=True, hide_index=True)
+
+            # ?? 媛쒕퀎 ?대젰 愿由?????????????????????????????????????????????????
+            st.divider()
+            st.subheader("?뵩 ?대젰 ?섏젙 / ??젣")
+
+            _notice_options = [
+                f"{b['notice_no']} | {(b.get('notice_name') or '')[:20]}"
+                for b in _filtered
+            ]
+            _sel_idx = st.selectbox(
+                "?섏젙???대젰 ?좏깮",
+                range(len(_filtered)),
+                format_func=lambda i: _notice_options[i],
+            )
+            _sel_bid = _filtered[_sel_idx]
+
+            with st.expander("?륅툘 ?곹깭 ?낅뜲?댄듃 & ?ㅼ젣 寃곌낵 ?낅젰"):
+                up_cols = st.columns([1, 1, 1, 1])
+                with up_cols[0]:
+                    up_status = st.selectbox(
+                        "?곹깭 蹂寃?,
+                        options=["pending", "won", "lost", "invalid"],
+                        index=["pending", "won", "lost", "invalid"].index(
+                            _sel_bid.get("status", "pending")
+                        ),
+                        format_func=lambda x: status_order[x][0],
+                    )
+                with up_cols[1]:
+                    up_win_amt = st.number_input(
+                        "?ㅼ젣 ?숈같媛 (??",
+                        min_value=0,
+                        value=int(_sel_bid.get("actual_win_amt") or 0),
+                        step=1_000,
+                        format="%d",
+                    )
+                with up_cols[2]:
+                    up_is_win = st.checkbox(
+                        "?닿? ?숈같",
+                        value=bool(_sel_bid.get("is_my_win", 0)),
+                    )
+                with up_cols[3]:
+                    st.markdown("<div style='padding-top:28px'></div>", unsafe_allow_html=True)
+                    if st.button("?뮶 ???, key="mb_update_btn", use_container_width=True, type="primary"):
+                        try:
+                            _conn_up2 = get_connection(DB_PATH)
+                            update_my_bid_result(
+                                _conn_up2,
+                                _sel_bid["notice_no"],
+                                status=up_status,
+                                actual_win_amt=float(up_win_amt) if up_win_amt > 0 else None,
+                                is_my_win=1 if up_is_win else 0,
+                            )
+                            _conn_up2.commit()
+                            _conn_up2.close()
+                            st.success("???낅뜲?댄듃 ?꾨즺")
+                            st.rerun()
+                        except Exception as _ue:
+                            st.error(f"???ㅻ쪟: {_ue}")
+
+            with st.expander("?뿊截??대젰 ??젣"):
+                st.warning(f"**{_sel_bid['notice_no']}** ?대젰????젣?섎㈃ 蹂듦뎄?????놁뒿?덈떎.")
+                if st.button(
+                    "??젣 ?뺤씤",
+                    key="mb_delete_btn",
+                    type="secondary",
+                    use_container_width=False,
+                ):
+                    try:
+                        _conn_del = get_connection(DB_PATH)
+                        delete_my_bid(_conn_del, _sel_bid["id"])
+                        _conn_del.commit()
+                        _conn_del.close()
+                        st.success("????젣 ?꾨즺")
+                        st.rerun()
+                    except Exception as _de:
+                        st.error(f"???ㅻ쪟: {_de}")
+
+        # ?? ?ъ같 ?대젰 李⑦듃 ????????????????????????????????????????????????????
+        _concluded = [b for b in _my_all if b["status"] in ("won", "lost")]
+        if len(_concluded) >= 2:
+            st.divider()
+            st.subheader("?뱤 ?ъ같 寃곌낵 遺꾩꽍")
+
+            # ?ъ같媛 vs ?ㅼ젣?숈같媛 ?곗젏??
+            _sc_data = [
+                b for b in _concluded
+                if b.get("my_bid_amount") and b.get("actual_win_amt")
+            ]
+            if _sc_data:
+                _sc_df = pd.DataFrame({
+                    "???ъ같媛(留뚯썝)":  [b["my_bid_amount"] / 10000 for b in _sc_data],
+                    "?ㅼ젣 ?숈같媛(留뚯썝)": [b["actual_win_amt"] / 10000 for b in _sc_data],
+                    "?곹깭":            [status_order[b["status"]][0] for b in _sc_data],
+                    "怨듦퀬紐?:          [b.get("notice_name") or b["notice_no"] for b in _sc_data],
+                })
+                fig_sc = px.scatter(
+                    _sc_df,
+                    x="?ㅼ젣 ?숈같媛(留뚯썝)",
+                    y="???ъ같媛(留뚯썝)",
+                    color="?곹깭",
+                    hover_name="怨듦퀬紐?,
+                    color_discrete_map={
+                        status_order["won"][0]: "#2e7d32",
+                        status_order["lost"][0]: "#c62828",
+                    },
+                    title="???ъ같媛 vs ?ㅼ젣 ?숈같媛",
+                    template="plotly_white",
+                )
+                # 45??湲곗???(???ъ같媛 = ?ㅼ젣 ?숈같媛)
+                _max_v = max(
+                    _sc_df["?ㅼ젣 ?숈같媛(留뚯썝)"].max(),
+                    _sc_df["???ъ같媛(留뚯썝)"].max(),
+                )
+                fig_sc.add_shape(
+                    type="line", x0=0, y0=0, x1=_max_v, y1=_max_v,
+                    line=dict(color="gray", dash="dash", width=1),
+                )
+                fig_sc.update_layout(height=380, margin=dict(t=50, b=40))
+                st.plotly_chart(fig_sc, use_container_width=True)
+
+            # ?ъ같??遺꾪룷 (???ъ같 ?곗씠??
+            _br_data = [b["my_bid_rate"] for b in _my_all if b.get("my_bid_rate")]
+            if _br_data:
+                fig_mbr2 = go.Figure()
+                fig_mbr2.add_trace(go.Histogram(
+                    x=_br_data, nbinsx=20,
+                    marker_color="rgba(33,150,243,0.6)",
+                    marker_line=dict(color="rgba(33,150,243,0.9)", width=0.5),
+                    name="???ъ같??%)",
+                ))
+                fig_mbr2.add_vline(
+                    x=float(np.mean(_br_data)), line_color="red", line_dash="dash",
+                    annotation_text=f"?됯퇏 {np.mean(_br_data):.3f}%",
+                )
+                fig_mbr2.update_layout(
+                    title="???ъ같??%) 遺꾪룷",
+                    xaxis_title="?ъ같??(%)",
+                    yaxis_title="鍮덈룄",
+                    height=280, margin=dict(t=50, b=40),
+                    template="plotly_white", showlegend=False,
+                )
+                st.plotly_chart(fig_mbr2, use_container_width=True)
+
+
+# ??????????????????????????????????????????????????????????????????????????????
+# ?명꽣
+# ??????????????????????????????????????????????????????????????????????????????
+st.divider()
+st.caption("?섎씪?ν꽣 怨듦났?곗씠?고룷??API 湲곕컲 ??GradientBoosting Quantile Regression + Monte Carlo ??李멸퀬??異붿쿇 ?쒖뒪??)
+
+

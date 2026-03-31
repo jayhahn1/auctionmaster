@@ -1,24 +1,24 @@
 """
 recommend.py
 ============
-입찰가 추천 엔진.
+?낆같媛 異붿쿇 ?붿쭊.
 
-핵심 로직 (POC 기준):
-  1. 입력 공고의 피처 → 분위수 회귀 모델로 P_ratio (= 예정가격/기초금액) 예측
-  2. P_hat_adj = (Q0.5 + safety_margin) × base_amount  (보수적 추정치)
-  3. lower_limit = lower_rate × P_hat_adj               (하한 추정)
-  4. Monte Carlo: triangular(Q0.2, Q0.5, Q0.8) 분포로 예정가격 샘플링
-     → P(하한미달) ≤ δ 을 만족하는 최소 델타(ε) 탐색
-  5. bid* = max(tick_round(lower_limit + 1), tick_round(lower_rate × P_hat_adj + ε))
-  6. 가드레일: bid* ≤ P_hat_adj (예가초과 방지)
+?듭떖 濡쒖쭅 (POC 湲곗?):
+  1. ?낅젰 怨듦퀬???쇱쿂 ??遺꾩쐞???뚭? 紐⑤뜽濡?P_ratio (= ?덉젙媛寃?湲곗큹湲덉븸) ?덉륫
+  2. P_hat_adj = (Q0.5 + safety_margin) 횞 base_amount  (蹂댁닔??異붿젙移?
+  3. lower_limit = lower_rate 횞 P_hat_adj               (?섑븳 異붿젙)
+  4. Monte Carlo: triangular(Q0.2, Q0.5, Q0.8) 遺꾪룷濡??덉젙媛寃??섑뵆留?
+     ??P(?섑븳誘몃떖) ??灌 ??留뚯”?섎뒗 理쒖냼 ?명?(琯) ?먯깋
+  5. bid* = max(tick_round(lower_limit + 1), tick_round(lower_rate 횞 P_hat_adj + 琯))
+  6. 媛?쒕젅?? bid* ??P_hat_adj (?덇?珥덇낵 諛⑹?)
 
-반환값:
-  bid_recommended    : 추천 투찰가 (원)
-  bid_rate_est       : 추천 투찰률 = bid / P_hat_adj × 100 (%)
-  mc_p_valid         : Monte Carlo 유효 투찰 확률
-  mc_p_inv_below     : 하한 미달 확률
-  mc_p_inv_above     : 예가 초과 확률
-  (기타 진단값 포함)
+諛섑솚媛?
+  bid_recommended    : 異붿쿇 ?ъ같媛 (??
+  bid_rate_est       : 異붿쿇 ?ъ같瑜?= bid / P_hat_adj 횞 100 (%)
+  mc_p_valid         : Monte Carlo ?좏슚 ?ъ같 ?뺣쪧
+  mc_p_inv_below     : ?섑븳 誘몃떖 ?뺣쪧
+  mc_p_inv_above     : ?덇? 珥덇낵 ?뺣쪧
+  (湲고? 吏꾨떒媛??ы븿)
 """
 
 import logging
@@ -32,39 +32,39 @@ import pandas as pd
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.preprocessing import LabelEncoder
 
-from config import (
+from auctionmaster.config import (
     DEFAULT_LOWER_RATE,
     DEFAULT_TICK_UNIT,
     MODEL_PATH,
     MONTE_CARLO_SAMPLES,
     TARGET_INVALID_PROB,
 )
-from features import build_feature_matrix, prepare_features
+from auctionmaster.features import build_feature_matrix, prepare_features
 
 logger = logging.getLogger(__name__)
 
-# 모델 번들 캐시 (동일 프로세스 내 재사용)
+# 紐⑤뜽 踰덈뱾 罹먯떆 (?숈씪 ?꾨줈?몄뒪 ???ъ궗??
 _bundle_cache: Optional[dict] = None
 
 
-# ─── 모델 로드 ────────────────────────────────────────────────────────────────
+# ??? 紐⑤뜽 濡쒕뱶 ????????????????????????????????????????????????????????????????
 
 def load_model(model_path: str = MODEL_PATH) -> dict:
     """
-    pickle로 저장된 모델 번들을 로드합니다 (메모리 캐싱 적용).
+    pickle濡???λ맂 紐⑤뜽 踰덈뱾??濡쒕뱶?⑸땲??(硫붾え由?罹먯떛 ?곸슜).
     """
     global _bundle_cache
     if _bundle_cache is None:
         path = Path(model_path)
         if not path.exists():
             raise FileNotFoundError(
-                f"모델 파일을 찾을 수 없습니다: {model_path}\n"
-                f"먼저 'python main.py train' 을 실행하세요."
+                f"紐⑤뜽 ?뚯씪??李얠쓣 ???놁뒿?덈떎: {model_path}\n"
+                f"癒쇱? 'python main.py train' ???ㅽ뻾?섏꽭??"
             )
         with path.open("rb") as f:
             _bundle_cache = pickle.load(f)
         logger.info(
-            "모델 로드: %s  (학습일: %s  n_train: %d)",
+            "紐⑤뜽 濡쒕뱶: %s  (?숈뒿?? %s  n_train: %d)",
             model_path,
             _bundle_cache.get("train_date", "?"),
             _bundle_cache.get("train_stats", {}).get("n_train", "?"),
@@ -73,38 +73,38 @@ def load_model(model_path: str = MODEL_PATH) -> dict:
 
 
 def reload_model(model_path: str = MODEL_PATH) -> dict:
-    """캐시를 무효화하고 모델을 강제 재로드합니다."""
+    """罹먯떆瑜?臾댄슚?뷀븯怨?紐⑤뜽??媛뺤젣 ?щ줈?쒗빀?덈떎."""
     global _bundle_cache
     _bundle_cache = None
     return load_model(model_path)
 
 
-# ─── 최소 단위 반올림 ─────────────────────────────────────────────────────────
+# ??? 理쒖냼 ?⑥쐞 諛섏삱由??????????????????????????????????????????????????????????
 
 def tick_round_up(value: float, tick: int = DEFAULT_TICK_UNIT) -> int:
     """
-    value를 tick 단위로 올림합니다.
-    예: tick_round_up(100.3, 10) → 110
+    value瑜?tick ?⑥쐞濡??щ┝?⑸땲??
+    ?? tick_round_up(100.3, 10) ??110
     """
     if tick <= 0:
         return int(math.ceil(value))
     return int(math.ceil(value / tick) * tick)
 
 
-# ─── 공고 dict → 학습 피처 변환 ──────────────────────────────────────────────
+# ??? 怨듦퀬 dict ???숈뒿 ?쇱쿂 蹂????????????????????????????????????????????????
 
 def _notice_to_df(notice: dict) -> pd.DataFrame:
     """
-    입력 공고 dict를 피처 파이프라인에 맞는 DataFrame 행으로 변환합니다.
+    ?낅젰 怨듦퀬 dict瑜??쇱쿂 ?뚯씠?꾨씪?몄뿉 留욌뒗 DataFrame ?됱쑝濡?蹂?섑빀?덈떎.
 
-    입력 공고 필수 키:
-        base_amount   (int or float, 원)
-    선택 키:
+    ?낅젰 怨듦퀬 ?꾩닔 ??
+        base_amount   (int or float, ??
+    ?좏깮 ??
         notice_name, org_name, region, work_type, open_datetime
     """
     base_amount = float(notice.get("base_amount", 0))
     if base_amount <= 0:
-        raise ValueError(f"base_amount가 유효하지 않습니다: {base_amount}")
+        raise ValueError(f"base_amount媛 ?좏슚?섏? ?딆뒿?덈떎: {base_amount}")
 
     row = {
         "notice_no":     notice.get("notice_no", "LIVE"),
@@ -115,8 +115,8 @@ def _notice_to_df(notice: dict) -> pd.DataFrame:
         "work_type":     notice.get("work_type", "__UNKNOWN__"),
         "base_amount":   base_amount,
         "open_datetime": notice.get("open_datetime", ""),
-        # prepare_features가 P_ratio 계산을 스킵하도록 for_training=False
-        "est_price":     base_amount,  # dummy (사용 안 함)
+        # prepare_features媛 P_ratio 怨꾩궛???ㅽ궢?섎룄濡?for_training=False
+        "est_price":     base_amount,  # dummy (?ъ슜 ????
         "win_bid":       None,
         "second_bid":    None,
         "bidders_count": None,
@@ -125,7 +125,7 @@ def _notice_to_df(notice: dict) -> pd.DataFrame:
     return pd.DataFrame([row])
 
 
-# ─── Monte Carlo 최적 델타 탐색 ──────────────────────────────────────────────
+# ??? Monte Carlo 理쒖쟻 ?명? ?먯깋 ??????????????????????????????????????????????
 
 def _mc_find_best_delta(
     q20: float,
@@ -139,38 +139,38 @@ def _mc_find_best_delta(
     target_invalid_prob: float = TARGET_INVALID_PROB,
 ) -> dict:
     """
-    삼각분포(q20, q50, q80)로 예정가격을 시뮬레이션하여
-    P(유효투찰) ≥ (1 - target_invalid_prob) 조건을 만족하는
-    하한 초과 최소 델타(ε)를 탐색합니다.
+    ?쇨컖遺꾪룷(q20, q50, q80)濡??덉젙媛寃⑹쓣 ?쒕??덉씠?섑븯??
+    P(?좏슚?ъ같) ??(1 - target_invalid_prob) 議곌굔??留뚯”?섎뒗
+    ?섑븳 珥덇낵 理쒖냼 ?명?(琯)瑜??먯깋?⑸땲??
 
-    bid(δ) = lower_rate × P_hat_adj + δ
-    유효 조건: lower_rate × P_sim ≤ bid(δ) ≤ P_sim
+    bid(灌) = lower_rate 횞 P_hat_adj + 灌
+    ?좏슚 議곌굔: lower_rate 횞 P_sim ??bid(灌) ??P_sim
 
     Returns
     -------
     dict:
-        best_delta       : 최적 δ (원)
-        p_valid_at_best  : 해당 δ에서의 유효 확률
-        p_inv_below      : 하한미달 확률
-        p_inv_above      : 예가초과 확률
-        p_hat_adj        : 조정된 P_hat (원)
+        best_delta       : 理쒖쟻 灌 (??
+        p_valid_at_best  : ?대떦 灌?먯꽌???좏슚 ?뺣쪧
+        p_inv_below      : ?섑븳誘몃떖 ?뺣쪧
+        p_inv_above      : ?덇?珥덇낵 ?뺣쪧
+        p_hat_adj        : 議곗젙??P_hat (??
         p_ratio_stats    : {min, q10, q25, q50, q75, q90, max}
     """
     rng = np.random.default_rng(seed=42)
 
-    # 삼각분포로 P_ratio 샘플링
+    # ?쇨컖遺꾪룷濡?P_ratio ?섑뵆留?
     p_ratio_samples = rng.triangular(
         left=min(q20, q50),
         mode=q50,
         right=max(q50, q80),
         size=n_samples,
     )
-    # 예정가격 시뮬레이션 (원)
+    # ?덉젙媛寃??쒕??덉씠??(??
     p_sim      = p_ratio_samples * base_amount
     p_hat_adj  = (q50 + safety_margin) * base_amount
 
-    # 델타 그리드: 0 ~ 1% of P_hat_adj (촘촘하게)
-    max_delta  = max(p_hat_adj * 0.01, 1_000_000)   # 최대 1% 또는 100만원
+    # ?명? 洹몃━?? 0 ~ 1% of P_hat_adj (珥섏킌?섍쾶)
+    max_delta  = max(p_hat_adj * 0.01, 1_000_000)   # 理쒕? 1% ?먮뒗 100留뚯썝
     n_steps    = 500
     delta_grid = np.linspace(0.0, max_delta, n_steps)
 
@@ -195,7 +195,7 @@ def _mc_find_best_delta(
             best_p_inv_above = p_inv_above
             break
     else:
-        # 목표 달성 불가 → 최대 유효확률 지점 선택
+        # 紐⑺몴 ?ъ꽦 遺덇? ??理쒕? ?좏슚?뺣쪧 吏???좏깮
         best_valids = []
         for delta in delta_grid:
             bid_c = lower_rate * p_hat_adj + delta
@@ -209,14 +209,14 @@ def _mc_find_best_delta(
         best_p_inv_below = float(np.mean(bid_best < lower_rate * p_sim))
         best_p_inv_above = float(np.mean(bid_best > p_sim))
         logger.warning(
-            "목표 유효확률(%.0f%%)을 달성하지 못했습니다. "
-            "최대 달성값: %.1f%% (δ=%.0f원)",
+            "紐⑺몴 ?좏슚?뺣쪧(%.0f%%)???ъ꽦?섏? 紐삵뻽?듬땲?? "
+            "理쒕? ?ъ꽦媛? %.1f%% (灌=%.0f??",
             (1.0 - target_invalid_prob) * 100,
             best_p_valid * 100,
             best_delta,
         )
 
-    # 분포 통계
+    # 遺꾪룷 ?듦퀎
     p_ratio_stats = {
         "min": float(np.min(p_ratio_samples)),
         "q10": float(np.quantile(p_ratio_samples, 0.10)),
@@ -237,7 +237,7 @@ def _mc_find_best_delta(
     }
 
 
-# ─── 메인 추천 함수 ───────────────────────────────────────────────────────────
+# ??? 硫붿씤 異붿쿇 ?⑥닔 ???????????????????????????????????????????????????????????
 
 def recommend_bid(
     notice: dict,
@@ -247,59 +247,59 @@ def recommend_bid(
     n_mc_samples: int  = MONTE_CARLO_SAMPLES,
 ) -> dict:
     """
-    단일 공고에 대한 입찰가 추천을 생성합니다.
+    ?⑥씪 怨듦퀬??????낆같媛 異붿쿇???앹꽦?⑸땲??
 
     Parameters
     ----------
     notice : dict
-        필수: base_amount (원)
-        선택: notice_name, org_name, region, work_type, open_datetime,
-              lower_rate (공고 상의 낙찰하한율, % 단위)
+        ?꾩닔: base_amount (??
+        ?좏깮: notice_name, org_name, region, work_type, open_datetime,
+              lower_rate (怨듦퀬 ?곸쓽 ?숈같?섑븳?? % ?⑥쐞)
     lower_rate : float
-        낙찰하한율 (0~1 범위, 기본 0.89745)
-        공고 dict에 'lower_rate' 키가 있으면 그 값(% 단위)을 사용합니다.
+        ?숈같?섑븳??(0~1 踰붿쐞, 湲곕낯 0.89745)
+        怨듦퀬 dict??'lower_rate' ?ㅺ? ?덉쑝硫?洹?媛?% ?⑥쐞)???ъ슜?⑸땲??
     tick : int
-        최소 입찰 단위 원화 (기본 1원)
+        理쒖냼 ?낆같 ?⑥쐞 ?먰솕 (湲곕낯 1??
     model_path : str
-        학습된 모델 pickle 파일 경로
+        ?숈뒿??紐⑤뜽 pickle ?뚯씪 寃쎈줈
     n_mc_samples : int
-        Monte Carlo 샘플 수
+        Monte Carlo ?섑뵆 ??
 
     Returns
     -------
     dict:
-        base_amount       : 기초금액 (원)
-        est_price_hat     : 예정가격 추정값 (원)
-        lower_limit_hat   : 하한금액 추정값 = lower_rate × est_price_hat (원)
-        bid_recommended   : 추천 투찰가 (원)
-        bid_rate_est      : 추천 투찰률 (%)
-        q20, q50, q80     : P_ratio 분위수 예측값
-        safety_margin     : 적용 안전마진
-        lower_rate        : 사용된 낙찰하한율
-        mc_p_valid        : Monte Carlo 유효 투찰 확률
-        mc_p_inv_below    : 하한미달 확률
-        mc_p_inv_above    : 예가초과 확률
-        mc_best_delta     : 최적 델타 (원)
-        p_ratio_stats     : 시뮬레이션 분포 요약
+        base_amount       : 湲곗큹湲덉븸 (??
+        est_price_hat     : ?덉젙媛寃?異붿젙媛?(??
+        lower_limit_hat   : ?섑븳湲덉븸 異붿젙媛?= lower_rate 횞 est_price_hat (??
+        bid_recommended   : 異붿쿇 ?ъ같媛 (??
+        bid_rate_est      : 異붿쿇 ?ъ같瑜?(%)
+        q20, q50, q80     : P_ratio 遺꾩쐞???덉륫媛?
+        safety_margin     : ?곸슜 ?덉쟾留덉쭊
+        lower_rate        : ?ъ슜???숈같?섑븳??
+        mc_p_valid        : Monte Carlo ?좏슚 ?ъ같 ?뺣쪧
+        mc_p_inv_below    : ?섑븳誘몃떖 ?뺣쪧
+        mc_p_inv_above    : ?덇?珥덇낵 ?뺣쪧
+        mc_best_delta     : 理쒖쟻 ?명? (??
+        p_ratio_stats     : ?쒕??덉씠??遺꾪룷 ?붿빟
     """
-    # 공고에 낙찰하한율이 명시된 경우 사용 (% → 소수)
+    # 怨듦퀬???숈같?섑븳?⑥씠 紐낆떆??寃쎌슦 ?ъ슜 (% ???뚯닔)
     if "lower_rate" in notice and notice["lower_rate"]:
         raw_lr = float(notice["lower_rate"])
-        # 100% 스케일(예: 89.745) vs 소수(0.89745) 자동 판별
+        # 100% ?ㅼ????? 89.745) vs ?뚯닔(0.89745) ?먮룞 ?먮퀎
         lower_rate = raw_lr / 100.0 if raw_lr > 1.0 else raw_lr
 
-    # ── 1. 모델 로드 ──────────────────────────────────────────────────────────
+    # ?? 1. 紐⑤뜽 濡쒕뱶 ??????????????????????????????????????????????????????????
     bundle        = load_model(model_path)
     models        = bundle["models"]
     encoders      = bundle["encoders"]
     safety_margin = bundle["safety_margin"]
 
-    # ── 2. 피처 행렬 생성 ─────────────────────────────────────────────────────
+    # ?? 2. ?쇱쿂 ?됰젹 ?앹꽦 ?????????????????????????????????????????????????????
     df_row = _notice_to_df(notice)
     df_row = prepare_features(df_row, for_training=False)
     X      = build_feature_matrix(df_row, encoders, fit=False)
 
-    # ── 3. 분위수별 P_ratio 예측 ──────────────────────────────────────────────
+    # ?? 3. 遺꾩쐞?섎퀎 P_ratio ?덉륫 ??????????????????????????????????????????????
     preds: dict[float, float] = {}
     for q, model in sorted(models.items()):
         preds[q] = float(model.predict(X)[0])
@@ -309,13 +309,13 @@ def recommend_bid(
     q50 = preds.get(0.5, preds[sorted_qs[len(sorted_qs) // 2]])
     q80 = preds.get(0.8, preds[sorted_qs[-1]])
 
-    # 단조성 보장 (q20 ≤ q50 ≤ q80)
+    # ?⑥“??蹂댁옣 (q20 ??q50 ??q80)
     q20 = min(q20, q50)
     q80 = max(q50, q80)
 
     base_amount = float(notice["base_amount"])
 
-    # ── 4. Monte Carlo 최적 델타 탐색 ─────────────────────────────────────────
+    # ?? 4. Monte Carlo 理쒖쟻 ?명? ?먯깋 ?????????????????????????????????????????
     mc = _mc_find_best_delta(
         q20=q20, q50=q50, q80=q80,
         safety_margin=safety_margin,
@@ -328,37 +328,37 @@ def recommend_bid(
     p_hat_adj   = mc["p_hat_adj"]
     lower_limit = lower_rate * p_hat_adj
 
-    # ── 5. 추천 입찰가 계산 ───────────────────────────────────────────────────
-    # 기본: lower_rate × P_hat_adj + best_delta, 올림
+    # ?? 5. 異붿쿇 ?낆같媛 怨꾩궛 ???????????????????????????????????????????????????
+    # 湲곕낯: lower_rate 횞 P_hat_adj + best_delta, ?щ┝
     bid_candidate = tick_round_up(lower_rate * p_hat_adj + mc["best_delta"], tick)
 
-    # 하한 미만 방지: 하한 + 1 tick 이상 보장
+    # ?섑븳 誘몃쭔 諛⑹?: ?섑븳 + 1 tick ?댁긽 蹂댁옣
     bid_min = tick_round_up(lower_limit, tick) + tick
     bid_recommended = max(bid_candidate, bid_min)
 
-    # 가드레일: 예가초과 방지 (P_hat_adj 이하)
+    # 媛?쒕젅?? ?덇?珥덇낵 諛⑹? (P_hat_adj ?댄븯)
     bid_recommended = min(bid_recommended, int(p_hat_adj))
 
-    # 최종 투찰률
+    # 理쒖쥌 ?ъ같瑜?
     bid_rate_est = (bid_recommended / p_hat_adj * 100.0) if p_hat_adj > 0 else None
 
     return {
-        # 입력 / 기본값
+        # ?낅젰 / 湲곕낯媛?
         "base_amount":       base_amount,
         "lower_rate":        lower_rate,
         "safety_margin":     safety_margin,
-        # 예측
+        # ?덉륫
         "q20":               q20,
         "q50":               q50,
         "q80":               q80,
-        "p_hat_adj":         (q50 + safety_margin),         # P_ratio 기준
-        "est_price_hat":     p_hat_adj,                     # 원화 기준 (원)
-        "lower_limit_hat":   lower_limit,                   # 원화 하한 (원)
-        # 추천
-        "bid_raw":           lower_rate * p_hat_adj,        # 보정 전 원시값
-        "bid_recommended":   bid_recommended,               # 최종 추천 투찰가 (원)
-        "bid_rate_est":      bid_rate_est,                  # 추천 투찰률 (%)
-        # Monte Carlo 결과
+        "p_hat_adj":         (q50 + safety_margin),         # P_ratio 湲곗?
+        "est_price_hat":     p_hat_adj,                     # ?먰솕 湲곗? (??
+        "lower_limit_hat":   lower_limit,                   # ?먰솕 ?섑븳 (??
+        # 異붿쿇
+        "bid_raw":           lower_rate * p_hat_adj,        # 蹂댁젙 ???먯떆媛?
+        "bid_recommended":   bid_recommended,               # 理쒖쥌 異붿쿇 ?ъ같媛 (??
+        "bid_rate_est":      bid_rate_est,                  # 異붿쿇 ?ъ같瑜?(%)
+        # Monte Carlo 寃곌낵
         "mc_best_delta":     mc["best_delta"],
         "mc_p_valid":        mc["p_valid_at_best"],
         "mc_p_inv_below":    mc["p_inv_below"],
@@ -367,7 +367,7 @@ def recommend_bid(
     }
 
 
-# ─── 백테스트 헬퍼 (선택 사용) ────────────────────────────────────────────────
+# ??? 諛깊뀒?ㅽ듃 ?ы띁 (?좏깮 ?ъ슜) ????????????????????????????????????????????????
 
 def backtest_single(
     notice: dict,
@@ -377,18 +377,18 @@ def backtest_single(
     model_path: str    = MODEL_PATH,
 ) -> dict:
     """
-    단일 공고에 대해 추천 결과와 실제 예정가격을 비교합니다.
-    백테스트 / 검증 목적으로 사용합니다.
+    ?⑥씪 怨듦퀬?????異붿쿇 寃곌낵? ?ㅼ젣 ?덉젙媛寃⑹쓣 鍮꾧탳?⑸땲??
+    諛깊뀒?ㅽ듃 / 寃利?紐⑹쟻?쇰줈 ?ъ슜?⑸땲??
 
     Returns
     -------
-    recommend_bid 결과 + 다음 추가 필드:
-        actual_est_price  : 실제 예정가격
-        actual_lower      : 실제 하한 = lower_rate × actual_est_price
-        bid_vs_actual_lower_diff : bid - actual_lower  (양수 = 하한 초과 = 유효)
-        is_valid          : 유효 투찰 여부 (하한 이상 & 예가 이하)
+    recommend_bid 寃곌낵 + ?ㅼ쓬 異붽? ?꾨뱶:
+        actual_est_price  : ?ㅼ젣 ?덉젙媛寃?
+        actual_lower      : ?ㅼ젣 ?섑븳 = lower_rate 횞 actual_est_price
+        bid_vs_actual_lower_diff : bid - actual_lower  (?묒닔 = ?섑븳 珥덇낵 = ?좏슚)
+        is_valid          : ?좏슚 ?ъ같 ?щ? (?섑븳 ?댁긽 & ?덇? ?댄븯)
         est_price_error   : est_price_hat - actual_est_price
-        est_price_error_pct: 오차율 (%)
+        est_price_error_pct: ?ㅼ감??(%)
     """
     result = recommend_bid(notice, lower_rate=lower_rate, tick=tick, model_path=model_path)
 
@@ -407,3 +407,4 @@ def backtest_single(
                                    / actual_est_price * 100,
     })
     return result
+

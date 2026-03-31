@@ -1,46 +1,46 @@
 """
 ingest.py
 =========
-데이터 수집 파이프라인.
+?곗씠???섏쭛 ?뚯씠?꾨씪??
 
-수집 흐름 (날짜 구간 단위):
-  Step 1. getOpengResultListInfoCnstwk (개찰일시 기준)
-          → 개찰결과 공사 목록 수집 (공고번호, 기관명, 참가수, 개찰업체정보 등)
-          → 필터 적용 후 경기 공고번호 목록을 메모리에 유지
-  Step 2. getOpengResultListInfoCnstwkPreparPcDetail (공고번호별 inqryDiv=2)
-          → 예비가격상세 수집 (예정가격, 기초금액, 예비가격 15건)
-          ★ 날짜범위 전국조회(구) 대신 Step 1 경기 공고번호만 개별 조회 (대폭 빠름)
-  Step 3. getScsbidListSttusCnstwk (개찰일시 기준)
-          → 낙찰정보 수집 (최종낙찰금액, 낙찰률)
-  Step 4. (옵션) getBidPblancListInfoCnstwk (등록일시 기준)
-          → 입찰공고 공사 목록 수집 (공사현장지역, 주공종명, 낙찰하한율 보완)
+?섏쭛 ?먮쫫 (?좎쭨 援ш컙 ?⑥쐞):
+  Step 1. getOpengResultListInfoCnstwk (媛쒖같?쇱떆 湲곗?)
+          ??媛쒖같寃곌낵 怨듭궗 紐⑸줉 ?섏쭛 (怨듦퀬踰덊샇, 湲곌?紐? 李멸??? 媛쒖같?낆껜?뺣낫 ??
+          ???꾪꽣 ?곸슜 ??寃쎄린 怨듦퀬踰덊샇 紐⑸줉??硫붾え由ъ뿉 ?좎?
+  Step 2. getOpengResultListInfoCnstwkPreparPcDetail (怨듦퀬踰덊샇蹂?inqryDiv=2)
+          ???덈퉬媛寃⑹긽???섏쭛 (?덉젙媛寃? 湲곗큹湲덉븸, ?덈퉬媛寃?15嫄?
+          ???좎쭨踰붿쐞 ?꾧뎅議고쉶(援? ???Step 1 寃쎄린 怨듦퀬踰덊샇留?媛쒕퀎 議고쉶 (???鍮좊쫫)
+  Step 3. getScsbidListSttusCnstwk (媛쒖같?쇱떆 湲곗?)
+          ???숈같?뺣낫 ?섏쭛 (理쒖쥌?숈같湲덉븸, ?숈같瑜?
+  Step 4. (?듭뀡) getBidPblancListInfoCnstwk (?깅줉?쇱떆 湲곗?)
+          ???낆같怨듦퀬 怨듭궗 紐⑸줉 ?섏쭛 (怨듭궗?꾩옣吏?? 二쇨났醫낅챸, ?숈같?섑븳??蹂댁셿)
 
-날짜 청크: 대용량 데이터를 위해 날짜 구간을 chunk_days 단위로 분할 처리합니다.
-           7일 단위 권장 (API totalCount 초과 방지).
+?좎쭨 泥?겕: ??⑸웾 ?곗씠?곕? ?꾪빐 ?좎쭨 援ш컙??chunk_days ?⑥쐞濡?遺꾪븷 泥섎━?⑸땲??
+           7???⑥쐞 沅뚯옣 (API totalCount 珥덇낵 諛⑹?).
 """
 
 import logging
 from datetime import date, timedelta
 from typing import Any, Optional
 
-from api_client import (
+from auctionmaster.api_client import (
     fetch_award_list,
     fetch_bid_notice_by_no,
     fetch_bid_notice_list,
     fetch_openg_result_list,
     fetch_reserve_price_detail_by_notice,
 )
-from config import DB_PATH, DEFAULT_FILTER_REGIONS
-from db import db_session, get_db_stats, init_db, upsert_reserve_price, upsert_tender
-from features import infer_region
+from auctionmaster.config import DB_PATH, DEFAULT_FILTER_REGIONS
+from auctionmaster.db import db_session, get_db_stats, init_db, upsert_reserve_price, upsert_tender
+from auctionmaster.features import infer_region
 
 logger = logging.getLogger(__name__)
 
 
-# ─── 유틸 ─────────────────────────────────────────────────────────────────────
+# ??? ?좏떥 ?????????????????????????????????????????????????????????????????????
 
 def _safe_float(value: Any) -> Optional[float]:
-    """숫자 변환 – 실패 시 None 반환."""
+    """?レ옄 蹂?????ㅽ뙣 ??None 諛섑솚."""
     if value is None or str(value).strip() in ("", "-"):
         return None
     try:
@@ -61,15 +61,15 @@ def _str(value: Any) -> Optional[str]:
     return s if s else None
 
 
-# ─── 필터 헬퍼 ───────────────────────────────────────────────────────────────
+# ??? ?꾪꽣 ?ы띁 ???????????????????????????????????????????????????????????????
 
 def _matches_region_filter(record: dict, filter_regions: list) -> bool:
     """
-    지역 필터 판정.
-    filter_regions 가 비어 있으면 전체 통과.
-    record 의 region 또는 org_name 이 필터 키워드 중 하나를 포함하면 True.
+    吏???꾪꽣 ?먯젙.
+    filter_regions 媛 鍮꾩뼱 ?덉쑝硫??꾩껜 ?듦낵.
+    record ??region ?먮뒗 org_name ???꾪꽣 ?ㅼ썙??以??섎굹瑜??ы븿?섎㈃ True.
 
-    예: filter_regions=["경기"] 이면 region="경기" 또는 org_name="경기도 광주시청" 모두 통과.
+    ?? filter_regions=["寃쎄린"] ?대㈃ region="寃쎄린" ?먮뒗 org_name="寃쎄린??愿묒＜?쒖껌" 紐⑤몢 ?듦낵.
     """
     if not filter_regions:
         return True
@@ -81,21 +81,21 @@ def _matches_region_filter(record: dict, filter_regions: list) -> bool:
     return False
 
 
-# ─── 필드 정규화 ──────────────────────────────────────────────────────────────
+# ??? ?꾨뱶 ?뺢퇋????????????????????????????????????????????????????????????????
 
 def normalise_openg_item(item: dict) -> dict:
     """
-    개찰결과 공사 목록 API 응답 → tenders 스키마.
+    媛쒖같寃곌낵 怨듭궗 紐⑸줉 API ?묐떟 ??tenders ?ㅽ궎留?
 
-    opengCorpInfo 형식: "업체명^사업자번호^대표자명^투찰금액^투찰율"
-    → 1순위 투찰금액을 win_bid 후보로 저장 (낙찰정보 API 값으로 나중에 덮어씀)
+    opengCorpInfo ?뺤떇: "?낆껜紐??ъ뾽?먮쾲????쒖옄紐??ъ같湲덉븸^?ъ같??
+    ??1?쒖쐞 ?ъ같湲덉븸??win_bid ?꾨낫濡????(?숈같?뺣낫 API 媛믪쑝濡??섏쨷????뼱?)
     """
     org = _str(item.get("ntceInsttNm"))
     corp_info = _str(item.get("opengCorpInfo"))
 
-    # opengCorpInfo에서 1순위 투찰금액 추출 (임시)
+    # opengCorpInfo?먯꽌 1?쒖쐞 ?ъ같湲덉븸 異붿텧 (?꾩떆)
     provisional_win_bid = None
-    if corp_info and "^" in corp_info and corp_info != "낙찰예정자 다수":
+    if corp_info and "^" in corp_info and corp_info != "?숈같?덉젙???ㅼ닔":
         parts = corp_info.split("^")
         if len(parts) >= 4:
             provisional_win_bid = _safe_float(parts[3])
@@ -121,14 +121,14 @@ def normalise_openg_item(item: dict) -> dict:
 
 def normalise_prepar_item(item: dict) -> tuple[dict, dict]:
     """
-    예비가격상세 API 응답 → (tenders 부분 레코드, reserve_prices 레코드).
+    ?덈퉬媛寃⑹긽??API ?묐떟 ??(tenders 遺遺??덉퐫?? reserve_prices ?덉퐫??.
 
-    API는 예비가격 1건당 1 row를 반환하므로,
-    같은 공고의 plnprc/bssamt는 모든 row에 반복 포함됩니다.
+    API???덈퉬媛寃?1嫄대떦 1 row瑜?諛섑솚?섎?濡?
+    媛숈? 怨듦퀬??plnprc/bssamt??紐⑤뱺 row??諛섎났 ?ы븿?⑸땲??
     """
     notice_no  = _str(item.get("bidNtceNo"))
     notice_ord = _str(item.get("bidNtceOrd")) or "000"
-    org        = _str(item.get("ntceInsttNm"))  # 이 API에는 없을 수 있음
+    org        = _str(item.get("ntceInsttNm"))  # ??API?먮뒗 ?놁쓣 ???덉쓬
 
     tender_partial = {
         "notice_no":       notice_no,
@@ -137,9 +137,9 @@ def normalise_prepar_item(item: dict) -> tuple[dict, dict]:
         "org_name":        org,
         "region":          infer_region(org) if org else None,
         "work_type":       None,
-        "base_amount":     _safe_float(item.get("bssamt")),    # 기초금액
-        "open_datetime":   _str(item.get("rlOpengDt")),        # 실개찰일시
-        "est_price":       _safe_float(item.get("plnprc")),    # 예정가격 ← 핵심
+        "base_amount":     _safe_float(item.get("bssamt")),    # 湲곗큹湲덉븸
+        "open_datetime":   _str(item.get("rlOpengDt")),        # ?ㅺ컻李곗씪??
+        "est_price":       _safe_float(item.get("plnprc")),    # ?덉젙媛寃????듭떖
         "win_bid":         None,
         "second_bid":      None,
         "bidders_count":   None,
@@ -153,8 +153,8 @@ def normalise_prepar_item(item: dict) -> tuple[dict, dict]:
         "notice_ord":   notice_ord,
         "bid_clsfc_no": _str(item.get("bidClsfcNo")) or "0",
         "rbid_no":      _str(item.get("rbidNo")) or "000",
-        "seq_no":       _safe_int(item.get("compnoRsrvtnPrceSno")),   # 복수예가순번
-        "reserve_price":_safe_float(item.get("bsisPlnprc")),          # 기초예정가격
+        "seq_no":       _safe_int(item.get("compnoRsrvtnPrceSno")),   # 蹂듭닔?덇??쒕쾲
+        "reserve_price":_safe_float(item.get("bsisPlnprc")),          # 湲곗큹?덉젙媛寃?
         "is_drawn":     1 if str(item.get("drwtYn", "N")).upper() == "Y" else 0,
         "draw_count":   _safe_int(item.get("drwtNum")) or 0,
     }
@@ -164,8 +164,8 @@ def normalise_prepar_item(item: dict) -> tuple[dict, dict]:
 
 def normalise_award_item(item: dict) -> dict:
     """
-    낙찰정보 공사 API 응답 → tenders 부분 레코드.
-    sucsfbidAmt(최종낙찰금액)가 win_bid의 정확한 값입니다.
+    ?숈같?뺣낫 怨듭궗 API ?묐떟 ??tenders 遺遺??덉퐫??
+    sucsfbidAmt(理쒖쥌?숈같湲덉븸)媛 win_bid???뺥솗??媛믪엯?덈떎.
     """
     org = _str(item.get("dminsttNm"))
     return {
@@ -178,19 +178,19 @@ def normalise_award_item(item: dict) -> dict:
         "base_amount":     None,
         "open_datetime":   _str(item.get("rlOpengDt")),
         "est_price":       None,
-        "win_bid":         _safe_float(item.get("sucsfbidAmt")),     # 최종낙찰금액
+        "win_bid":         _safe_float(item.get("sucsfbidAmt")),     # 理쒖쥌?숈같湲덉븸
         "second_bid":      None,
         "bidders_count":   _safe_int(item.get("prtcptCnum")),
         "lower_rate":      None,
         "openg_corp_info": None,
-        "raw_progress":    "개찰완료",
+        "raw_progress":    "媛쒖같?꾨즺",
     }
 
 
 def normalise_bid_notice_item(item: dict) -> dict:
     """
-    입찰공고 공사 API 응답 → tenders 부분 레코드 (enrichment용).
-    cnstrtsiteRgnNm, mainCnsttyNm, sucsfbidLwltRate를 보완합니다.
+    ?낆같怨듦퀬 怨듭궗 API ?묐떟 ??tenders 遺遺??덉퐫??(enrichment??.
+    cnstrtsiteRgnNm, mainCnsttyNm, sucsfbidLwltRate瑜?蹂댁셿?⑸땲??
     """
     raw_region = _str(item.get("cnstrtsiteRgnNm"))
     org        = _str(item.get("ntceInsttNm"))
@@ -203,7 +203,7 @@ def normalise_bid_notice_item(item: dict) -> dict:
         "org_name":        org,
         "region":          region,
         "work_type":       _str(item.get("mainCnsttyNm")),
-        "base_amount":     _safe_float(item.get("bssamt")),     # 기초금액 ← 추가
+        "base_amount":     _safe_float(item.get("bssamt")),     # 湲곗큹湲덉븸 ??異붽?
         "open_datetime":   _str(item.get("opengDt")),
         "est_price":       None,
         "win_bid":         None,
@@ -215,12 +215,12 @@ def normalise_bid_notice_item(item: dict) -> dict:
     }
 
 
-# ─── 날짜 청크 생성 ───────────────────────────────────────────────────────────
+# ??? ?좎쭨 泥?겕 ?앹꽦 ???????????????????????????????????????????????????????????
 
 def _date_chunks(start: date, end: date, chunk_days: int = 7):
     """
-    [start, end] 날짜 구간을 chunk_days 단위로 분할하고
-    각 청크를 (bgn_dt, end_dt) 문자열 튜플 ("YYYYMMDDHHMM") 로 yield합니다.
+    [start, end] ?좎쭨 援ш컙??chunk_days ?⑥쐞濡?遺꾪븷?섍퀬
+    媛?泥?겕瑜?(bgn_dt, end_dt) 臾몄옄???쒗뵆 ("YYYYMMDDHHMM") 濡?yield?⑸땲??
     """
     cur = start
     while cur <= end:
@@ -232,7 +232,7 @@ def _date_chunks(start: date, end: date, chunk_days: int = 7):
         cur = chunk_end + timedelta(days=1)
 
 
-# ─── 메인 수집 함수 ───────────────────────────────────────────────────────────
+# ??? 硫붿씤 ?섏쭛 ?⑥닔 ???????????????????????????????????????????????????????????
 
 def run_build(
     start: date,
@@ -243,30 +243,30 @@ def run_build(
     filter_regions: Optional[list] = None,
 ) -> None:
     """
-    [start, end] 기간의 공사 입찰 데이터를 수집하여 SQLite에 저장합니다.
+    [start, end] 湲곌컙??怨듭궗 ?낆같 ?곗씠?곕? ?섏쭛?섏뿬 SQLite????ν빀?덈떎.
 
     Parameters
     ----------
-    start          : 수집 시작일
-    end            : 수집 종료일 (포함)
-    enrich_notices : True이면 입찰공고 API를 추가 호출하여 지역/공종/하한율 보완
-    chunk_days     : 날짜 청크 크기 (기본 7일)
-    db_path        : SQLite 파일 경로
-    filter_regions : 지역 키워드 목록 (예: ["경기"]).
-                     None 또는 빈 리스트이면 전체 저장.
-                     region 또는 org_name 에 키워드가 포함된 레코드만 저장합니다.
-                     ※ 공종(work_type) 필터는 enrich_notices=True 후 train 단계에서
-                       --filter-work-type 으로 적용하세요.
+    start          : ?섏쭛 ?쒖옉??
+    end            : ?섏쭛 醫낅즺??(?ы븿)
+    enrich_notices : True?대㈃ ?낆같怨듦퀬 API瑜?異붽? ?몄텧?섏뿬 吏??怨듭쥌/?섑븳??蹂댁셿
+    chunk_days     : ?좎쭨 泥?겕 ?ш린 (湲곕낯 7??
+    db_path        : SQLite ?뚯씪 寃쎈줈
+    filter_regions : 吏???ㅼ썙??紐⑸줉 (?? ["寃쎄린"]).
+                     None ?먮뒗 鍮?由ъ뒪?몄씠硫??꾩껜 ???
+                     region ?먮뒗 org_name ???ㅼ썙?쒓? ?ы븿???덉퐫?쒕쭔 ??ν빀?덈떎.
+                     ??怨듭쥌(work_type) ?꾪꽣??enrich_notices=True ??train ?④퀎?먯꽌
+                       --filter-work-type ?쇰줈 ?곸슜?섏꽭??
     """
     flt = filter_regions or DEFAULT_FILTER_REGIONS
     if flt:
-        logger.info("지역 필터 적용: %s", flt)
+        logger.info("吏???꾪꽣 ?곸슜: %s", flt)
 
     init_db(db_path)
 
     total_days = (end - start).days + 1
     logger.info(
-        "=== build 시작: %s → %s (%d일, chunk=%d일) ===",
+        "=== build ?쒖옉: %s ??%s (%d?? chunk=%d?? ===",
         start.isoformat(), end.isoformat(), total_days, chunk_days,
     )
 
@@ -274,10 +274,10 @@ def run_build(
                     "filtered_out": 0}
 
     for bgn_dt, end_dt in _date_chunks(start, end, chunk_days):
-        logger.info("── 청크 처리: %s – %s ──", bgn_dt, end_dt)
+        logger.info("?? 泥?겕 泥섎━: %s ??%s ??", bgn_dt, end_dt)
 
-        # ── Step 1: 개찰결과 공사 목록 ──────────────────────────────────────
-        # 저장된 공고번호를 Step 2 에서 재사용하기 위해 수집
+        # ?? Step 1: 媛쒖같寃곌낵 怨듭궗 紐⑸줉 ??????????????????????????????????????
+        # ??λ맂 怨듦퀬踰덊샇瑜?Step 2 ?먯꽌 ?ъ궗?⑺븯湲??꾪빐 ?섏쭛
         saved_notice_nos: set[str] = set()
         cnt = skip = 0
         with db_session(db_path) as conn:
@@ -291,19 +291,19 @@ def run_build(
                 upsert_tender(conn, rec)
                 saved_notice_nos.add(rec["notice_no"])
                 cnt += 1
-        logger.info("  [개찰결과] %d건 저장 (필터 제외: %d건)", cnt, skip)
+        logger.info("  [媛쒖같寃곌낵] %d嫄????(?꾪꽣 ?쒖쇅: %d嫄?", cnt, skip)
         grand_totals["openg"] += cnt
         grand_totals["filtered_out"] += skip
 
-        # ── Step 2: 예비가격상세 – 공고번호별 개별 조회 ─────────────────────
-        # ★ 날짜범위 전국조회(전국 23,000+건 페이지네이션) 대신
-        #   Step 1 에서 저장된 경기 공고번호만 개별 조회(inqryDiv=2)합니다.
-        #   → 전국 231 페이지 vs 경기 공고 282건: API 호출 수 비슷하지만
-        #     응답당 레코드 수가 적어(~15건) 총 전송량이 대폭 줄어 빠릅니다.
+        # ?? Step 2: ?덈퉬媛寃⑹긽????怨듦퀬踰덊샇蹂?媛쒕퀎 議고쉶 ?????????????????????
+        # ???좎쭨踰붿쐞 ?꾧뎅議고쉶(?꾧뎅 23,000+嫄??섏씠吏?ㅼ씠?? ???
+        #   Step 1 ?먯꽌 ??λ맂 寃쎄린 怨듦퀬踰덊샇留?媛쒕퀎 議고쉶(inqryDiv=2)?⑸땲??
+        #   ???꾧뎅 231 ?섏씠吏 vs 寃쎄린 怨듦퀬 282嫄? API ?몄텧 ??鍮꾩듂?섏?留?
+        #     ?묐떟???덉퐫???섍? ?곸뼱(~15嫄? 珥??꾩넚?됱씠 ???以꾩뼱 鍮좊쫭?덈떎.
         cnt_tender = cnt_reserve = 0
         if saved_notice_nos:
             logger.info(
-                "  [예비가격상세] 공고번호별 조회 시작 (%d개 공고) …",
+                "  [reserve detail] per-notice fetch start (%d notices)",
                 len(saved_notice_nos),
             )
             with db_session(db_path) as conn:
@@ -319,13 +319,13 @@ def run_build(
                             upsert_reserve_price(conn, reserve_rec)
                             cnt_reserve += 1
         logger.info(
-            "  [예비가격상세] tender=%d건, reserve_price=%d건 저장 "
-            "(공고번호별 조회 %d개)",
+            "  [?덈퉬媛寃⑹긽?? tender=%d嫄? reserve_price=%d嫄????"
+            "(怨듦퀬踰덊샇蹂?議고쉶 %d媛?",
             cnt_tender, cnt_reserve, len(saved_notice_nos),
         )
         grand_totals["prepar"] += cnt_reserve
 
-        # ── Step 3: 낙찰정보 ────────────────────────────────────────────────
+        # ?? Step 3: ?숈같?뺣낫 ????????????????????????????????????????????????
         cnt = skip = 0
         with db_session(db_path) as conn:
             for item in fetch_award_list(bgn_dt, end_dt):
@@ -337,18 +337,18 @@ def run_build(
                     continue
                 upsert_tender(conn, rec)
                 cnt += 1
-        logger.info("  [낙찰정보] %d건 저장 (필터 제외: %d건)", cnt, skip)
+        logger.info("  [?숈같?뺣낫] %d嫄????(?꾪꽣 ?쒖쇅: %d嫄?", cnt, skip)
         grand_totals["award"] += cnt
         grand_totals["filtered_out"] += skip
 
-        # ── Step 4 (선택): 입찰공고 공사 목록 enrichment ──────────────────
-        # ★ 날짜범위 방식(등록일시) 대신 Step 1 에서 수집한 공고번호별 개별 조회.
-        #   이유: 입찰공고는 개찰일보다 수주~수개월 전에 등록되므로,
-        #         개찰일 기준 날짜범위로 조회하면 매칭 실패(work_type=NULL) 발생.
+        # ?? Step 4 (?좏깮): ?낆같怨듦퀬 怨듭궗 紐⑸줉 enrichment ??????????????????
+        # ???좎쭨踰붿쐞 諛⑹떇(?깅줉?쇱떆) ???Step 1 ?먯꽌 ?섏쭛??怨듦퀬踰덊샇蹂?媛쒕퀎 議고쉶.
+        #   ?댁쑀: ?낆같怨듦퀬??媛쒖같?쇰낫???섏＜~?섍컻???꾩뿉 ?깅줉?섎?濡?
+        #         媛쒖같??湲곗? ?좎쭨踰붿쐞濡?議고쉶?섎㈃ 留ㅼ묶 ?ㅽ뙣(work_type=NULL) 諛쒖깮.
         if enrich_notices and saved_notice_nos:
             cnt = 0
             logger.info(
-                "  [입찰공고 enrichment] 공고번호별 조회 시작 (%d개) …",
+                "  [notice enrichment] per-notice fetch start (%d notices)",
                 len(saved_notice_nos),
             )
             with db_session(db_path) as conn:
@@ -359,13 +359,17 @@ def run_build(
                             continue
                         upsert_tender(conn, rec)
                         cnt += 1
-            logger.info("  [입찰공고 enrichment] %d건 저장 (공고번호별 %d개)", cnt, len(saved_notice_nos))
+            logger.info(
+                "  [notice enrichment] saved %d rows across %d notices",
+                cnt,
+                len(saved_notice_nos),
+            )
             grand_totals["notices"] += cnt
 
-    # ── 최종 통계 ─────────────────────────────────────────────────────────
+    # ?? 理쒖쥌 ?듦퀎 ?????????????????????????????????????????????????????????
     logger.info(
-        "=== build 완료 ===  개찰결과=%d  예비가격=%d  낙찰=%d  공고enrichment=%d  "
-        "(지역필터 제외 합계: %d건)",
+        "=== build ?꾨즺 ===  媛쒖같寃곌낵=%d  ?덈퉬媛寃?%d  ?숈같=%d  怨듦퀬enrichment=%d  "
+        "(吏??븘???쒖쇅 ?⑷퀎: %d嫄?",
         grand_totals["openg"],
         grand_totals["prepar"],
         grand_totals["award"],
@@ -373,12 +377,12 @@ def run_build(
         grand_totals["filtered_out"],
     )
 
-    # DB 현황 요약 출력
+    # DB ?꾪솴 ?붿빟 異쒕젰
     with db_session(db_path) as conn:
         stats = get_db_stats(conn)
     logger.info(
-        "DB 현황: 총 공고=%d  예정가격보유=%d  낙찰금액보유=%d  "
-        "예비가격=%d  기간=%s ~ %s",
+        "DB ?꾪솴: 珥?怨듦퀬=%d  ?덉젙媛寃⑸낫??%d  ?숈같湲덉븸蹂댁쑀=%d  "
+        "?덈퉬媛寃?%d  湲곌컙=%s ~ %s",
         stats["total_tenders"],
         stats["tenders_with_est_price"],
         stats["tenders_with_win_bid"],
@@ -386,3 +390,4 @@ def run_build(
         stats["open_dt_min"],
         stats["open_dt_max"],
     )
+
