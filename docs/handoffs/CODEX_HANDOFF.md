@@ -19,6 +19,17 @@ Use this document when Codex completes a structural or implementation-heavy chan
 
 - record validation commands
 
+### Branch / PR
+
+- record the working branch name
+- record whether a PR has been opened
+- do not hand off work as "done" if it was pushed directly to `main`
+
+### Status Sync
+
+- update `docs/STATUS.md` when the completed step changes repository state
+- keep this handoff focused on implementation context, not the rolling project checklist
+
 ### Risks
 
 - note anything not yet validated
@@ -36,6 +47,7 @@ The repository has been restructured into:
 - `docs/` for project memory
 
 Root compatibility wrappers should remain in place unless the team explicitly retires them.
+Normal delivery should happen through a feature branch and pull request, not a direct push to `main`.
 
 ## Latest Snapshot
 

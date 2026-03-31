@@ -37,16 +37,37 @@ These are intentionally thin and should call into `auctionmaster/` whenever poss
 Repository memory and operating documentation.
 If the team changes the structure or workflow, update docs in the same change.
 
+- `ROADMAP.md`: strategic plan and milestone direction
+- `STATUS.md`: rolling execution log for what was finished and what remains
+- `handoffs/`: agent-specific transition notes
+
 ### Root wrappers
 
 - `main.py`: compatibility wrapper to keep `python main.py ...` working
 - `app.py`: compatibility wrapper to keep `streamlit run app.py` working
+
+## Branch And PR Policy
+
+- do not push directly to `main`
+- create a working branch for each meaningful change
+- open a pull request for review and merge tracking
+- include validation notes and risks in the PR description or handoff
+
+This policy applies to both human contributors and coding agents.
 
 ## Runtime Configuration
 
 - `.env.example` documents the expected local configuration keys
 - `.env` is auto-loaded by `auctionmaster.config`
 - `python main.py doctor` is the fastest way to verify that the API key, DB path, model path, and core packages are ready
+
+## Progress Tracking Convention
+
+- use `docs/ROADMAP.md` for phase-level planning
+- use `docs/STATUS.md` for step-by-step execution updates
+- use handoff docs for agent reasoning, ownership, and transfer notes
+
+If a step materially changes repository state, update `docs/STATUS.md` in the same change.
 
 ## Rules For New Files
 
