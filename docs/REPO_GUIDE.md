@@ -41,6 +41,13 @@ If the team changes the structure or workflow, update docs in the same change.
 - `STATUS.md`: rolling execution log for what was finished and what remains
 - `handoffs/`: agent-specific transition notes
 
+### `tests/`
+
+Lightweight regression coverage for the refactored foundation.
+Keep fast smoke tests here so structural changes can be checked without live API calls.
+- `test_foundation_smoke.py`: config, doctor, recommendation path, sample payload
+- `test_ingest_db_smoke.py`: ingest normalization, region filtering, SQLite helpers
+
 ### Root wrappers
 
 - `main.py`: compatibility wrapper to keep `python main.py ...` working
@@ -68,6 +75,12 @@ This policy applies to both human contributors and coding agents.
 - use handoff docs for agent reasoning, ownership, and transfer notes
 
 If a step materially changes repository state, update `docs/STATUS.md` in the same change.
+
+## Verification Convention
+
+- use `python -m unittest tests.test_foundation_smoke -v` as the minimum regression check after foundational changes
+- use `python -m unittest tests.test_ingest_db_smoke -v` after touching ingest or SQLite behavior
+- add broader test coverage as ingest, training, and UI flows are stabilized
 
 ## Rules For New Files
 

@@ -37,9 +37,13 @@ docs/
   GLOSSARY.md
   REPO_GUIDE.md
   ROADMAP.md
+  STATUS.md
   handoffs/
     CLAUDE_HANDOFF.md
     CODEX_HANDOFF.md
+tests/
+  test_foundation_smoke.py
+  test_ingest_db_smoke.py
 main.py
 app.py
 sample_notice.json
@@ -83,6 +87,8 @@ python main.py stats
 python main.py build --start 20250101 --end 20250131 --enrich
 python main.py train --filter-region Gyeonggi
 python main.py recommend --notice-json sample_notice.json
+python -m unittest tests.test_foundation_smoke -v
+python -m unittest tests.test_ingest_db_smoke -v
 ```
 
 Streamlit:
