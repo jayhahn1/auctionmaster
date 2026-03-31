@@ -4,6 +4,10 @@
 
 The project is moving from a promising prototype into an operational decision-support product.
 
+This document is intentionally strategic.
+Do not use it as the detailed per-step work log.
+Use `docs/STATUS.md` for rolling execution updates.
+
 ## Phase 1: Stability And Documentation
 
 - complete repository cleanup
@@ -48,3 +52,7 @@ The current change set starts Phase 1 by introducing:
 - collaboration docs
 - roadmap and glossary
 
+## Tracking Rule
+
+- update this file when priorities, phases, or milestone ordering change
+- update `docs/STATUS.md` when a concrete implementation step is completed

@@ -105,6 +105,7 @@ python scripts/supplement_enrich.py
 - [Repo Guide](docs/REPO_GUIDE.md)
 - [Glossary](docs/GLOSSARY.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Status](docs/STATUS.md)
 - [Claude Handoff](docs/handoffs/CLAUDE_HANDOFF.md)
 - [Codex Handoff](docs/handoffs/CODEX_HANDOFF.md)
 - [Agent Collaboration Rules](AGENTS.md)
