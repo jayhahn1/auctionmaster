@@ -1,15 +1,14 @@
 {
-  "_comment": "recommend 명령 테스트용 샘플 공고 입력 파일 (경기도 광주시 / 업종코드 4993)",
-  "_usage":   "python main.py recommend --notice-json sample_notice.json",
-  "_note":    "업종코드 4993 ≈ 나라장터 mainCnsttyNm '조경식재ㆍ시설물공사업' (DB 실제 값)",
-
-  "notice_no":     "20250K00000000",
-  "notice_ord":    "000",
-  "notice_name":   "경기도 광주시 도시공원 조경시설물 설치 공사",
-  "org_name":      "경기도 광주시",
-  "region":        "경기",
-  "work_type":     "조경식재ㆍ시설물공사업",
-  "base_amount":   350000000,
+  "_comment": "Sample payload for `python main.py recommend --notice-json sample_notice.json`.",
+  "_usage": "python main.py recommend --notice-json sample_notice.json",
+  "_note": "This sample uses a Gyeonggi-region landscaping notice with a lower rate of 89.745%.",
+  "notice_no": "20250K00000000",
+  "notice_ord": "000",
+  "notice_name": "경기 광주시 근린공원 조경시설물 설치 공사",
+  "org_name": "경기도 광주시",
+  "region": "경기",
+  "work_type": "조경식재시설물공사",
+  "base_amount": 350000000,
   "open_datetime": "2025-09-10 11:00:00",
-  "lower_rate":    89.745
+  "lower_rate": 89.745
 }

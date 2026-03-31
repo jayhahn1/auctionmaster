@@ -58,6 +58,11 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - added `.env` auto-loading via `auctionmaster/env.py`
 - removed the hardcoded fallback API key from `auctionmaster/config.py`
 - added `python main.py doctor` for local environment checks
+- added foundation smoke tests for config loading, doctor, and recommendation flow
+- restored a valid `sample_notice.json` and cleaned recommendation-path runtime strings
+- repaired Korean region inference in `auctionmaster/features.py`
+- cleaned runtime-facing strings and docstrings in `auctionmaster/ingest.py`, `auctionmaster/db.py`, and `auctionmaster/train.py`
+- added ingest/DB smoke tests for normalization, filtering, and SQLite setup
 
 ### Files Touched
 
@@ -65,24 +70,35 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - `auctionmaster/config.py`
 - `auctionmaster/cli.py`
 - `auctionmaster/api_client.py`
+- `auctionmaster/features.py`
+- `auctionmaster/recommend.py`
+- `auctionmaster/ingest.py`
+- `auctionmaster/db.py`
+- `auctionmaster/train.py`
 - `scripts/api_watcher.py`
 - `scripts/supplement_watcher.py`
 - `README.md`
 - `docs/REPO_GUIDE.md`
 - `docs/GLOSSARY.md`
+- `docs/STATUS.md`
+- `tests/test_foundation_smoke.py`
+- `tests/test_ingest_db_smoke.py`
+- `sample_notice.json`
 
 ### Commands Run
 
 - `python -m pip install -r requirements.txt`
 - `python -c "import streamlit; print(streamlit.__version__)"`
 - `python main.py --help`
+- `python -m unittest tests.test_foundation_smoke -v`
+- `python -m unittest tests.test_ingest_db_smoke -v`
 
 ### Risks
 
-- core ingestion, training, and recommendation modules still contain garbled comments and docstrings from old encoding damage
-- `sample_notice.json` has not been fully normalized yet
-- no automated tests exist yet for config loading, CLI commands, or recommendation paths
+- lower-priority modules such as `api_client.py` and some legacy scripts still contain garbled comments from old encoding damage
+- test coverage is still smoke-level and does not yet cover CLI execution paths or training-output assertions
+- the current work is on branch `feature/smoke-tests-foundation`; PR has not been opened yet
 
 ### Next Step
 
-- add a small smoke-test suite for `doctor`, config loading, and the recommendation path so the new structure is guarded by automation
+- extend tests into CLI execution paths and training-output assertions, then open a PR from `feature/smoke-tests-foundation`
