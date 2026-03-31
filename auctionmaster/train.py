@@ -1,25 +1,25 @@
 """
 train.py
 ========
-학습 파이프라인.
+?숈뒿 ?뚯씠?꾨씪??
 
-알고리즘:
-  scikit-learn GradientBoostingRegressor (loss="quantile")를
-  분위수별(0.2 / 0.5 / 0.8)로 각각 학습합니다.
+?뚭퀬由ъ쬁:
+  scikit-learn GradientBoostingRegressor (loss="quantile")瑜?
+  遺꾩쐞?섎퀎(0.2 / 0.5 / 0.8)濡?媛곴컖 ?숈뒿?⑸땲??
 
-출력:
-  g2b_model.pkl – 다음 내용을 포함하는 번들 dict:
+異쒕젰:
+  g2b_model.pkl ???ㅼ쓬 ?댁슜???ы븿?섎뒗 踰덈뱾 dict:
     models          : dict[float, GradientBoostingRegressor]
     encoders        : dict[str, LabelEncoder]
     feature_names   : list[str]
     quantiles       : list[float]
-    safety_margin   : float  (학습 잔차 Q{SAFETY_MARGIN_QUANTILE} 분위수)
-    train_stats     : dict   (학습/테스트 셋 크기, MAE, RMSE 등)
+    safety_margin   : float  (?숈뒿 ?붿감 Q{SAFETY_MARGIN_QUANTILE} 遺꾩쐞??
+    train_stats     : dict   (?숈뒿/?뚯뒪?????ш린, MAE, RMSE ??
     train_date      : str    (UTC ISO timestamp)
 
-평가:
-  시간 순으로 70/30 분할하여 테스트 MAE·RMSE 및
-  모의 무효투찰률(하한미달·예가초과)을 출력합니다.
+?됯?:
+  ?쒓컙 ?쒖쑝濡?70/30 遺꾪븷?섏뿬 ?뚯뒪??MAE쨌RMSE 諛?
+  紐⑥쓽 臾댄슚?ъ같瑜??섑븳誘몃떖쨌?덇?珥덇낵)??異쒕젰?⑸땲??
 """
 
 import logging
@@ -33,7 +33,7 @@ import pandas as pd
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.preprocessing import LabelEncoder
 
-from config import (
+from auctionmaster.config import (
     DB_PATH,
     DEFAULT_FILTER_REGIONS,
     DEFAULT_FILTER_WORK_TYPES,
@@ -47,8 +47,8 @@ from config import (
     SAFETY_MARGIN_QUANTILE,
     SUBSAMPLE,
 )
-from db import db_session, fetch_training_data
-from features import (
+from auctionmaster.db import db_session, fetch_training_data
+from auctionmaster.features import (
     ALL_FEATURES,
     CATEGORICAL_FEATURES,
     NUMERIC_FEATURES,
@@ -59,7 +59,7 @@ from features import (
 logger = logging.getLogger(__name__)
 
 
-# ─── 유틸 ─────────────────────────────────────────────────────────────────────
+# ??? ?좏떥 ?????????????????????????????????????????????????????????????????????
 
 def _mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.mean(np.abs(y_true - y_pred)))
@@ -69,7 +69,7 @@ def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
 
 
-# ─── 핵심 학습 함수 ───────────────────────────────────────────────────────────
+# ??? ?듭떖 ?숈뒿 ?⑥닔 ???????????????????????????????????????????????????????????
 
 def run_train(
     db_path: str = DB_PATH,
@@ -82,41 +82,41 @@ def run_train(
     date_end: Optional[str] = None,
 ) -> Optional[dict]:
     """
-    DB에서 데이터를 로드하고 분위수 회귀 모델을 학습합니다.
+    DB?먯꽌 ?곗씠?곕? 濡쒕뱶?섍퀬 遺꾩쐞???뚭? 紐⑤뜽???숈뒿?⑸땲??
 
     Parameters
     ----------
-    db_path           : SQLite 파일 경로
-    model_path        : 학습 결과 저장 경로 (.pkl)
-    test_ratio        : 시간 순 테스트 셋 비율 (기본 30%)
-    verbose           : True이면 상세 로그 출력
-    filter_regions    : 지역 키워드 목록 (예: ["경기"]).
-                        None 이면 config.DEFAULT_FILTER_REGIONS 사용.
-                        빈 리스트 [] 이면 전체 학습.
-    filter_work_types : 공종명 키워드 목록 (예: ["조경시설물설치공사업"]).
-                        None 이면 config.DEFAULT_FILTER_WORK_TYPES 사용.
-                        빈 리스트 [] 이면 전체 학습.
-    date_start        : 개찰일시 하한 (예: "2023-01-01").  None = 제한 없음.
-    date_end          : 개찰일시 상한 (예: "2023-01-31").  None = 제한 없음.
+    db_path           : SQLite ?뚯씪 寃쎈줈
+    model_path        : ?숈뒿 寃곌낵 ???寃쎈줈 (.pkl)
+    test_ratio        : ?쒓컙 ???뚯뒪????鍮꾩쑉 (湲곕낯 30%)
+    verbose           : True?대㈃ ?곸꽭 濡쒓렇 異쒕젰
+    filter_regions    : 吏???ㅼ썙??紐⑸줉 (?? ["寃쎄린"]).
+                        None ?대㈃ config.DEFAULT_FILTER_REGIONS ?ъ슜.
+                        鍮?由ъ뒪??[] ?대㈃ ?꾩껜 ?숈뒿.
+    filter_work_types : 怨듭쥌紐??ㅼ썙??紐⑸줉 (?? ["議곌꼍?쒖꽕臾쇱꽕移섍났?ъ뾽"]).
+                        None ?대㈃ config.DEFAULT_FILTER_WORK_TYPES ?ъ슜.
+                        鍮?由ъ뒪??[] ?대㈃ ?꾩껜 ?숈뒿.
+    date_start        : 媛쒖같?쇱떆 ?섑븳 (?? "2023-01-01").  None = ?쒗븳 ?놁쓬.
+    date_end          : 媛쒖같?쇱떆 ?곹븳 (?? "2023-01-31").  None = ?쒗븳 ?놁쓬.
 
     Returns
     -------
-    저장된 bundle dict (오류 시 None)
+    ??λ맂 bundle dict (?ㅻ쪟 ??None)
     """
-    # None → config 기본값 적용
+    # None ??config 湲곕낯媛??곸슜
     if filter_regions is None:
         filter_regions = DEFAULT_FILTER_REGIONS or []
     if filter_work_types is None:
         filter_work_types = DEFAULT_FILTER_WORK_TYPES or []
 
     if filter_regions:
-        logger.info("지역 필터: %s", filter_regions)
+        logger.info("吏???꾪꽣: %s", filter_regions)
     if filter_work_types:
-        logger.info("공종 필터: %s", filter_work_types)
+        logger.info("怨듭쥌 ?꾪꽣: %s", filter_work_types)
     if date_start or date_end:
-        logger.info("날짜 필터: %s ~ %s", date_start or "-", date_end or "-")
+        logger.info("?좎쭨 ?꾪꽣: %s ~ %s", date_start or "-", date_end or "-")
 
-    # ── 1. 데이터 로드 ────────────────────────────────────────────────────────
+    # ?? 1. ?곗씠??濡쒕뱶 ????????????????????????????????????????????????????????
     with db_session(db_path) as conn:
         records = fetch_training_data(
             conn,
@@ -127,21 +127,21 @@ def run_train(
         )
 
     if not records:
-        logger.error("학습 데이터가 없습니다. 먼저 'build' 명령을 실행하세요.")
+        logger.error("?숈뒿 ?곗씠?곌? ?놁뒿?덈떎. 癒쇱? 'build' 紐낅졊???ㅽ뻾?섏꽭??")
         return None
 
     df_raw = pd.DataFrame(records)
-    logger.info("원시 레코드: %d건", len(df_raw))
+    logger.info("Loaded %d raw training records", len(df_raw))
 
-    # ── 2. 피처 생성 ──────────────────────────────────────────────────────────
+    # ?? 2. ?쇱쿂 ?앹꽦 ??????????????????????????????????????????????????????????
     df = prepare_features(df_raw, for_training=True)
-    logger.info("피처 생성 후: %d건  P_ratio: [%.4f, %.4f]",
+    logger.info("?쇱쿂 ?앹꽦 ?? %d嫄? P_ratio: [%.4f, %.4f]",
                 len(df), df["P_ratio"].min(), df["P_ratio"].max())
 
     if len(df) < 30:
-        logger.warning("학습 데이터가 매우 적습니다 (%d건). 모델 신뢰도가 낮을 수 있습니다.", len(df))
+        logger.warning("?숈뒿 ?곗씠?곌? 留ㅼ슦 ?곸뒿?덈떎 (%d嫄?. 紐⑤뜽 ?좊ː?꾧? ??쓣 ???덉뒿?덈떎.", len(df))
 
-    # ── 3. 시간 순 Train / Test 분할 ─────────────────────────────────────────
+    # ?? 3. ?쒓컙 ??Train / Test 遺꾪븷 ?????????????????????????????????????????
     df_sorted  = df.sort_values("_dt", na_position="first").reset_index(drop=True)
     split_idx  = max(int(len(df_sorted) * (1 - test_ratio)), 1)
     df_train   = df_sorted.iloc[:split_idx].copy()
@@ -149,7 +149,7 @@ def run_train(
 
     logger.info("Train=%d  Test=%d", len(df_train), len(df_test))
 
-    # ── 4. 피처 행렬 ──────────────────────────────────────────────────────────
+    # ?? 4. ?쇱쿂 ?됰젹 ??????????????????????????????????????????????????????????
     encoders: dict[str, LabelEncoder] = {}
     X_train = build_feature_matrix(df_train, encoders, fit=True)
     y_train = df_train["P_ratio"].values
@@ -157,13 +157,13 @@ def run_train(
     X_test  = build_feature_matrix(df_test, encoders, fit=False)
     y_test  = df_test["P_ratio"].values
 
-    logger.info("피처 행렬: X_train %s  X_test %s", X_train.shape, X_test.shape)
+    logger.info("?쇱쿂 ?됰젹: X_train %s  X_test %s", X_train.shape, X_test.shape)
 
-    # ── 5. 분위수별 학습 ──────────────────────────────────────────────────────
+    # ?? 5. 遺꾩쐞?섎퀎 ?숈뒿 ??????????????????????????????????????????????????????
     models: dict[float, GradientBoostingRegressor] = {}
 
     for q in QUANTILES:
-        logger.info("학습 중: quantile=%.2f …", q)
+        logger.info("Training quantile=%.2f", q)
         gbr = GradientBoostingRegressor(
             loss="quantile",
             alpha=q,
@@ -177,21 +177,21 @@ def run_train(
         )
         gbr.fit(X_train, y_train)
         models[q] = gbr
-        logger.info("  quantile=%.2f 완료", q)
+        logger.info("  quantile=%.2f ?꾨즺", q)
 
-    # ── 6. 안전마진 계산 (학습 셋 잔차 기반) ─────────────────────────────────
+    # ?? 6. ?덉쟾留덉쭊 怨꾩궛 (?숈뒿 ???붿감 湲곕컲) ?????????????????????????????????
     median_q = 0.5 if 0.5 in QUANTILES else QUANTILES[len(QUANTILES) // 2]
     y_hat_train = models[median_q].predict(X_train)
-    residuals   = y_train - y_hat_train          # 양수 = 과소추정
+    residuals   = y_train - y_hat_train          # ?묒닔 = 怨쇱냼異붿젙
     safety_margin = float(np.quantile(residuals, SAFETY_MARGIN_QUANTILE))
 
     logger.info(
-        "안전마진 (잔차 Q%.2f): %+.6f  "
-        "(적용 시 P_hat_adj = P_hat + %.6f)",
+        "?덉쟾留덉쭊 (?붿감 Q%.2f): %+.6f  "
+        "(?곸슜 ??P_hat_adj = P_hat + %.6f)",
         SAFETY_MARGIN_QUANTILE, safety_margin, safety_margin,
     )
 
-    # ── 7. 테스트 셋 평가 ─────────────────────────────────────────────────────
+    # ?? 7. ?뚯뒪?????됯? ?????????????????????????????????????????????????????
     train_stats: dict = {
         "n_train": len(df_train),
         "n_test":  len(df_test),
@@ -206,13 +206,13 @@ def run_train(
         train_stats["test_mae"]  = mae
         train_stats["test_rmse"] = rmse
 
-        logger.info("테스트 평가: MAE=%.5f  RMSE=%.5f", mae, rmse)
+        logger.info("?뚯뒪???됯?: MAE=%.5f  RMSE=%.5f", mae, rmse)
 
-        # 모의 투찰 시뮬레이션 (adjusted P_hat으로 하한에 투찰했을 때)
+        # 紐⑥쓽 ?ъ같 ?쒕??덉씠??(adjusted P_hat?쇰줈 ?섑븳???ъ같?덉쓣 ??
         base_amounts   = df_test["base_amount"].values
         true_est       = df_test["est_price"].values
         p_hat_adj      = (y_hat_test + safety_margin) * base_amounts
-        bid_simulation = DEFAULT_LOWER_RATE * p_hat_adj + 1  # 하한 + 1원
+        bid_simulation = DEFAULT_LOWER_RATE * p_hat_adj + 1  # ?섑븳 + 1??
 
         lower_limits   = DEFAULT_LOWER_RATE * true_est
         n              = len(true_est)
@@ -228,19 +228,19 @@ def run_train(
         })
 
         logger.info(
-            "모의 투찰(하한+1원): 유효=%.1f%%  하한미달=%.2f%%  예가초과=%.2f%%",
+            "紐⑥쓽 ?ъ같(?섑븳+1??: ?좏슚=%.1f%%  ?섑븳誘몃떖=%.2f%%  ?덇?珥덇낵=%.2f%%",
             valid_rate * 100, inv_below * 100, inv_above * 100,
         )
 
         if verbose:
-            # 분위수별 테스트 커버리지
+            # 遺꾩쐞?섎퀎 ?뚯뒪??而ㅻ쾭由ъ?
             for q, model in sorted(models.items()):
                 y_q = model.predict(X_test)
                 coverage = float(np.mean(y_test <= y_q))
-                logger.info("  Q%.2f 커버리지: %.2f%% (이상적: %.0f%%)",
+                logger.info("  Q%.2f 而ㅻ쾭由ъ?: %.2f%% (?댁긽?? %.0f%%)",
                             q, coverage * 100, q * 100)
 
-    # ── 8. 모델 번들 저장 ─────────────────────────────────────────────────────
+    # ?? 8. 紐⑤뜽 踰덈뱾 ????????????????????????????????????????????????????????
     bundle = {
         "models":              models,
         "encoders":            encoders,
@@ -251,10 +251,10 @@ def run_train(
         "safety_margin":       safety_margin,
         "train_stats":         train_stats,
         "train_date":          datetime.now(timezone.utc).isoformat(),
-        # 학습에 적용된 필터 (재현성 추적)
+        # ?숈뒿???곸슜???꾪꽣 (?ы쁽??異붿쟻)
         "filter_regions":      filter_regions,
         "filter_work_types":   filter_work_types,
-        # 날짜 범위 필터 (재현성 추적)
+        # ?좎쭨 踰붿쐞 ?꾪꽣 (?ы쁽??異붿쟻)
         "date_start":          date_start,
         "date_end":            date_end,
     }
@@ -265,5 +265,6 @@ def run_train(
     with out_path.open("wb") as f:
         pickle.dump(bundle, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-    logger.info("모델 저장 완료: %s", model_path)
+    logger.info("紐⑤뜽 ????꾨즺: %s", model_path)
     return bundle
+

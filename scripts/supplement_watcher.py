@@ -1,14 +1,14 @@
 """
 supplement_watcher.py
 =====================
-입찰공고 API 복구 감지 후 supplement_enrich.py 자동 실행.
+?낆같怨듦퀬 API 蹂듦뎄 媛먯? ??supplement_enrich.py ?먮룞 ?ㅽ뻾.
 
-동작:
-  1. 1시간마다 입찰공고 API 헬스체크
-  2. 복구 확인 시 supplement_enrich.py 실행 (work_type 보완 + 재학습)
-  3. 완료 후 종료
+?숈옉:
+  1. 1?쒓컙留덈떎 ?낆같怨듦퀬 API ?ъ뒪泥댄겕
+  2. 蹂듦뎄 ?뺤씤 ??supplement_enrich.py ?ㅽ뻾 (work_type 蹂댁셿 + ?ы븰??
+  3. ?꾨즺 ??醫낅즺
 
-실행:
+?ㅽ뻾:
     nohup python3 supplement_watcher.py > /dev/null 2>&1 &
 """
 
@@ -19,10 +19,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-PROJECT_DIR    = Path(__file__).parent.resolve()
-LOG_FILE       = PROJECT_DIR / "supplement_watcher.log"
+REPO_ROOT    = Path(__file__).resolve().parents[1]
+LOG_FILE       = REPO_ROOT / "supplement_watcher.log"
 KST            = timezone(timedelta(hours=9))
-CHECK_INTERVAL = 3600    # 1시간
+CHECK_INTERVAL = 3600    # 1?쒓컙
 API_TIMEOUT    = 15
 
 logging.basicConfig(
@@ -38,14 +38,14 @@ logger = logging.getLogger("supp_watcher")
 
 
 def _api_alive() -> bool:
-    """입찰공고 API (inqryDiv=1) 헬스체크."""
-    sys.path.insert(0, str(PROJECT_DIR))
+    """?낆같怨듦퀬 API (inqryDiv=1) ?ъ뒪泥댄겕."""
+    sys.path.insert(0, str(REPO_ROOT))
     try:
-        from config import API_KEY, BID_NOTICE_BASE_URL, OP_BID_CNSTWK
+        from auctionmaster.config import BID_NOTICE_BASE_URL, OP_BID_CNSTWK, require_api_key
         import requests
         url    = f"{BID_NOTICE_BASE_URL}/{OP_BID_CNSTWK}"
         params = {
-            "ServiceKey":  API_KEY,
+            "ServiceKey":  require_api_key(),
             "type":        "json",
             "inqryDiv":    "1",
             "inqryBgnDt":  "202301010000",
@@ -57,43 +57,46 @@ def _api_alive() -> bool:
         resp.raise_for_status()
         body  = resp.json().get("response", {}).get("body", {})
         total = int(body.get("totalCount", 0) or 0)
-        logger.info("헬스체크 totalCount=%d", total)
+        logger.info("?ъ뒪泥댄겕 totalCount=%d", total)
         return total > 0
     except Exception as e:
-        logger.warning("헬스체크 실패: %s", e)
+        logger.warning("?ъ뒪泥댄겕 ?ㅽ뙣: %s", e)
         return False
 
 
 def main():
     logger.info("=" * 60)
-    logger.info("supplement_watcher 시작  (%s)",
+    logger.info("supplement_watcher ?쒖옉  (%s)",
                 datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST"))
-    logger.info("입찰공고 API 복구 대기 중 …  (매 %d분마다 확인)", CHECK_INTERVAL // 60)
+    logger.info("?낆같怨듦퀬 API 蹂듦뎄 ?湲?以??? (留?%d遺꾨쭏???뺤씤)", CHECK_INTERVAL // 60)
     logger.info("=" * 60)
 
     attempt = 0
     while True:
         attempt += 1
-        logger.info("── [시도 %d] %s ──",
+        logger.info("?? [?쒕룄 %d] %s ??",
                     attempt, datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST"))
 
         if _api_alive():
-            logger.info("✅ 입찰공고 API 정상!  supplement_enrich 시작 …")
+            logger.info("Bid notice API is back; starting supplement_enrich")
             result = subprocess.run(
-                [sys.executable, str(PROJECT_DIR / "supplement_enrich.py")],
-                cwd=str(PROJECT_DIR),
+                [sys.executable, str(REPO_ROOT / "scripts" / "supplement_enrich.py")],
+                cwd=str(REPO_ROOT),
             )
             if result.returncode == 0:
-                logger.info("✅ supplement_enrich 완료. watcher 종료.")
+                logger.info("??supplement_enrich ?꾨즺. watcher 醫낅즺.")
             else:
-                logger.error("❌ supplement_enrich 실패 (rc=%d).", result.returncode)
+                logger.error("??supplement_enrich ?ㅽ뙣 (rc=%d).", result.returncode)
             break
         else:
             next_t = (datetime.now(KST) + timedelta(seconds=CHECK_INTERVAL)
                      ).strftime("%H:%M KST")
-            logger.info("❌ API 아직 복구 안 됨. 다음 시도: %s", next_t)
+            logger.info("??API ?꾩쭅 蹂듦뎄 ???? ?ㅼ쓬 ?쒕룄: %s", next_t)
             time.sleep(CHECK_INTERVAL)
 
 
 if __name__ == "__main__":
     main()
+
+
+

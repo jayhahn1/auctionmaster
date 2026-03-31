@@ -1,16 +1,16 @@
 """
 enrich_est_price.py
 ===================
-openg_corp_info 필드에 담긴 투찰률(율)로 est_price(예정가격)를 역산하여
-DB에 업데이트합니다.  API 호출 없이 즉시 완료됩니다.
+openg_corp_info ?꾨뱶???닿릿 ?ъ같瑜???濡?est_price(?덉젙媛寃?瑜???궛?섏뿬
+DB???낅뜲?댄듃?⑸땲??  API ?몄텧 ?놁씠 利됱떆 ?꾨즺?⑸땲??
 
-역산 공식:
-    est_price = 투찰금액 ÷ (투찰률 ÷ 100)
+??궛 怨듭떇:
+    est_price = ?ъ같湲덉븸 첨 (?ъ같瑜?첨 100)
 
-검증 결과: 2023년 1월 실측값 대비 오차율 0.00% (완벽 일치)
+寃利?寃곌낵: 2023??1???ㅼ륫媛??鍮??ㅼ감??0.00% (?꾨꼍 ?쇱튂)
 
-이유: 투찰률 = 투찰금액 / 예정가격 × 100  →  예정가격 = 투찰금액 / (투찰률/100)
-      어느 업체의 데이터를 써도 동일한 예정가격이 나옴.
+?댁쑀: ?ъ같瑜?= ?ъ같湲덉븸 / ?덉젙媛寃?횞 100  ?? ?덉젙媛寃?= ?ъ같湲덉븸 / (?ъ같瑜?100)
+      ?대뒓 ?낆껜???곗씠?곕? ?⑤룄 ?숈씪???덉젙媛寃⑹씠 ?섏샂.
 """
 
 import sqlite3
@@ -18,35 +18,35 @@ import logging
 import sys
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).parent.resolve()
-sys.path.insert(0, str(PROJECT_DIR))
-from config import DB_PATH
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+from auctionmaster.config import DB_PATH
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(str(PROJECT_DIR / "enrich_est_price.log")),
+        logging.FileHandler(str(REPO_ROOT / "enrich_est_price.log")),
     ],
 )
 logger = logging.getLogger(__name__)
 
 
-# ── 유효 P_ratio 범위 (이 범위 벗어나면 이상값으로 폐기) ────────────────────
+# ?? ?좏슚 P_ratio 踰붿쐞 (??踰붿쐞 踰쀬뼱?섎㈃ ?댁긽媛믪쑝濡??먭린) ????????????????????
 P_RATIO_MIN = 0.60
 P_RATIO_MAX = 1.10
 
 
 def _parse_est_from_corp_info(corp_info: str) -> float | None:
     """
-    openg_corp_info 문자열에서 예정가격을 역산합니다.
+    openg_corp_info 臾몄옄?댁뿉???덉젙媛寃⑹쓣 ??궛?⑸땲??
 
-    형식: "업체명^사업자번호^대표자^투찰금액^투찰률|업체명^..."
-    예시: "지성건설산업^5138115463^김승호^297829000^87.81|..."
+    ?뺤떇: "?낆껜紐??ъ뾽?먮쾲????쒖옄^?ъ같湲덉븸^?ъ같瑜??낆껜紐?..."
+    ?덉떆: "吏?깃굔?ㅼ궛??5138115463^源?뱁샇^297829000^87.81|..."
 
-    투찰률은 투찰금액/예정가격×100 이므로:
-        예정가격 = 투찰금액 / (투찰률 / 100)
+    ?ъ같瑜좎? ?ъ같湲덉븸/?덉젙媛寃㈒?00 ?대?濡?
+        ?덉젙媛寃?= ?ъ같湲덉븸 / (?ъ같瑜?/ 100)
     """
     if not corp_info:
         return None
@@ -75,7 +75,7 @@ def run(db_path: str = DB_PATH) -> dict:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
 
-    # est_price 없는데 openg_corp_info 있는 레코드
+    # est_price ?녿뒗??openg_corp_info ?덈뒗 ?덉퐫??
     rows = conn.execute("""
         SELECT notice_no, notice_ord, open_datetime,
                openg_corp_info
@@ -91,7 +91,7 @@ def run(db_path: str = DB_PATH) -> dict:
     skipped = 0
     invalid = 0
 
-    logger.info("역산 대상: %d건", total)
+    logger.info("Est price reconstruction target: %d records", total)
 
     for row in rows:
         est = _parse_est_from_corp_info(row["openg_corp_info"])
@@ -100,7 +100,7 @@ def run(db_path: str = DB_PATH) -> dict:
             skipped += 1
             continue
 
-        # 기초금액이 있으면 P_ratio 범위 검사
+        # 湲곗큹湲덉븸???덉쑝硫?P_ratio 踰붿쐞 寃??
         ba_row = conn.execute(
             "SELECT base_amount FROM tenders WHERE notice_no=? AND notice_ord=?",
             (row["notice_no"], row["notice_ord"])
@@ -123,9 +123,11 @@ def run(db_path: str = DB_PATH) -> dict:
     conn.commit()
     conn.close()
 
-    logger.info("─" * 50)
-    logger.info("완료 | 업데이트: %d건 / 스킵: %d건 / 이상값 제외: %d건 / 전체: %d건",
-                updated, skipped, invalid, total)
+    logger.info("?" * 50)
+    logger.info(
+        "Complete | updated=%d skipped=%d invalid=%d total=%d",
+        updated, skipped, invalid, total,
+    )
     return {"updated": updated, "skipped": skipped, "invalid": invalid, "total": total}
 
 
@@ -133,8 +135,10 @@ if __name__ == "__main__":
     r = run()
     print()
     print("=" * 50)
-    print(f"  est_price 역산 완료")
-    print(f"  업데이트: {r['updated']:,}건")
-    print(f"  스킵(파싱불가): {r['skipped']:,}건")
-    print(f"  이상값 제외: {r['invalid']:,}건")
+    print("  est_price reconstruction complete")
+    print(f"  updated: {r['updated']:,}")
+    print(f"  skipped: {r['skipped']:,}")
+    print(f"  invalid: {r['invalid']:,}")
     print("=" * 50)
+
+

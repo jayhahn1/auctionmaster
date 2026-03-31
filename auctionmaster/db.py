@@ -1,12 +1,12 @@
 """
 db.py
 =====
-SQLite 스키마 정의 및 CRUD 헬퍼 함수.
+SQLite ?ㅽ궎留??뺤쓽 諛?CRUD ?ы띁 ?⑥닔.
 
-테이블:
-  tenders        – 공고 1건 단위 메인 데이터
-  reserve_prices – 복수예비가격 (공고당 최대 15건)
-  my_bids        – 내 투찰 이력 (등록/결과 추적)
+?뚯씠釉?
+  tenders        ??怨듦퀬 1嫄??⑥쐞 硫붿씤 ?곗씠??
+  reserve_prices ??蹂듭닔?덈퉬媛寃?(怨듦퀬??理쒕? 15嫄?
+  my_bids        ?????ъ같 ?대젰 (?깅줉/寃곌낵 異붿쟻)
 """
 
 import sqlite3
@@ -14,45 +14,45 @@ import logging
 from contextlib import contextmanager
 from typing import Any, Generator, List, Optional
 
-from config import DB_PATH
+from auctionmaster.config import DB_PATH
 
 logger = logging.getLogger(__name__)
 
-# ─── DDL ──────────────────────────────────────────────────────────────────────
+# ??? DDL ??????????????????????????????????????????????????????????????????????
 SCHEMA_SQL = """
--- 입찰 공고 메인 테이블
+-- ?낆같 怨듦퀬 硫붿씤 ?뚯씠釉?
 CREATE TABLE IF NOT EXISTS tenders (
-    notice_no        TEXT    NOT NULL,          -- 입찰공고번호
-    notice_ord       TEXT    NOT NULL,          -- 입찰공고차수
-    notice_name      TEXT,                      -- 입찰공고명
-    org_name         TEXT,                      -- 공고기관명(ntceInsttNm) 또는 수요기관명
-    region           TEXT,                      -- 공사현장 지역명 (파생 또는 API)
-    work_type        TEXT,                      -- 주공종명 (mainCnsttyNm)
-    base_amount      REAL,                      -- 기초금액 (bssamt, 원)
-    open_datetime    TEXT,                      -- 개찰일시 (ISO 형식)
-    est_price        REAL,                      -- 예정가격 (plnprc, 원) ← 핵심 목표변수의 분자
-    win_bid          REAL,                      -- 최종낙찰금액 (sucsfbidAmt, 원)
-    second_bid       REAL,                      -- 2순위 투찰금액 (API에서 미제공 시 NULL)
-    bidders_count    INTEGER,                   -- 참가업체수 (prtcptCnum)
-    lower_rate       REAL,                      -- 낙찰하한율 (sucsfbidLwltRate, %)
-    openg_corp_info  TEXT,                      -- 개찰업체정보 원문 ("업체명^bizno^대표자^금액^율")
-    raw_progress     TEXT,                      -- 개찰완료/유찰/재입찰
+    notice_no        TEXT    NOT NULL,          -- ?낆같怨듦퀬踰덊샇
+    notice_ord       TEXT    NOT NULL,          -- ?낆같怨듦퀬李⑥닔
+    notice_name      TEXT,                      -- ?낆같怨듦퀬紐?
+    org_name         TEXT,                      -- 怨듦퀬湲곌?紐?ntceInsttNm) ?먮뒗 ?섏슂湲곌?紐?
+    region           TEXT,                      -- 怨듭궗?꾩옣 吏??챸 (?뚯깮 ?먮뒗 API)
+    work_type        TEXT,                      -- 二쇨났醫낅챸 (mainCnsttyNm)
+    base_amount      REAL,                      -- 湲곗큹湲덉븸 (bssamt, ??
+    open_datetime    TEXT,                      -- 媛쒖같?쇱떆 (ISO ?뺤떇)
+    est_price        REAL,                      -- ?덉젙媛寃?(plnprc, ?? ???듭떖 紐⑺몴蹂?섏쓽 遺꾩옄
+    win_bid          REAL,                      -- 理쒖쥌?숈같湲덉븸 (sucsfbidAmt, ??
+    second_bid       REAL,                      -- 2?쒖쐞 ?ъ같湲덉븸 (API?먯꽌 誘몄젣怨???NULL)
+    bidders_count    INTEGER,                   -- 李멸??낆껜??(prtcptCnum)
+    lower_rate       REAL,                      -- ?숈같?섑븳??(sucsfbidLwltRate, %)
+    openg_corp_info  TEXT,                      -- 媛쒖같?낆껜?뺣낫 ?먮Ц ("?낆껜紐?bizno^??쒖옄^湲덉븸^??)
+    raw_progress     TEXT,                      -- 媛쒖같?꾨즺/?좎같/?ъ엯李?
     created_at       TEXT    DEFAULT CURRENT_TIMESTAMP,
     updated_at       TEXT    DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (notice_no, notice_ord)
 );
 
--- 복수예비가격 상세 테이블 (공고 1건에 최대 15건)
+-- 蹂듭닔?덈퉬媛寃??곸꽭 ?뚯씠釉?(怨듦퀬 1嫄댁뿉 理쒕? 15嫄?
 CREATE TABLE IF NOT EXISTS reserve_prices (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     notice_no       TEXT    NOT NULL,
     notice_ord      TEXT    NOT NULL,
-    bid_clsfc_no    TEXT,                       -- 입찰분류번호
-    rbid_no         TEXT,                       -- 재입찰번호
-    seq_no          INTEGER,                    -- 복수예가순번 (1~15)
-    reserve_price   REAL,                       -- 기초예정가격 (bsisPlnprc, 원)
-    is_drawn        INTEGER DEFAULT 0,          -- 추첨여부 (drwtYn: Y=1)
-    draw_count      INTEGER DEFAULT 0,          -- 추첨횟수 (drwtNum)
+    bid_clsfc_no    TEXT,                       -- ?낆같遺꾨쪟踰덊샇
+    rbid_no         TEXT,                       -- ?ъ엯李곕쾲??
+    seq_no          INTEGER,                    -- 蹂듭닔?덇??쒕쾲 (1~15)
+    reserve_price   REAL,                       -- 湲곗큹?덉젙媛寃?(bsisPlnprc, ??
+    is_drawn        INTEGER DEFAULT 0,          -- 異붿꺼?щ? (drwtYn: Y=1)
+    draw_count      INTEGER DEFAULT 0,          -- 異붿꺼?잛닔 (drwtNum)
     created_at      TEXT    DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (notice_no, notice_ord) REFERENCES tenders(notice_no, notice_ord)
 );
@@ -70,10 +70,10 @@ CREATE INDEX IF NOT EXISTS idx_reserve_notice
     ON reserve_prices(notice_no, notice_ord);
 """
 
-# ─── 연결 관리 ────────────────────────────────────────────────────────────────
+# ??? ?곌껐 愿由?????????????????????????????????????????????????????????????????
 
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
-    """WAL 모드, Row Factory 설정 포함 연결 반환."""
+    """WAL 紐⑤뱶, Row Factory ?ㅼ젙 ?ы븿 ?곌껐 諛섑솚."""
     conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -85,7 +85,7 @@ def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
 @contextmanager
 def db_session(db_path: str = DB_PATH) -> Generator[sqlite3.Connection, None, None]:
     """
-    커밋/롤백을 자동 처리하는 컨텍스트 매니저.
+    而ㅻ컠/濡ㅻ갚???먮룞 泥섎━?섎뒗 而⑦뀓?ㅽ듃 留ㅻ땲?.
 
     Usage:
         with db_session() as conn:
@@ -103,19 +103,19 @@ def db_session(db_path: str = DB_PATH) -> Generator[sqlite3.Connection, None, No
 
 
 def init_db(db_path: str = DB_PATH) -> None:
-    """테이블과 인덱스를 생성합니다 (이미 존재하면 무시)."""
+    """?뚯씠釉붽낵 ?몃뜳?ㅻ? ?앹꽦?⑸땲??(?대? 議댁옱?섎㈃ 臾댁떆)."""
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.executescript(MY_BIDS_SCHEMA_SQL)
     logger.info("DB initialized: %s", db_path)
 
 
-# ─── CRUD 헬퍼 ────────────────────────────────────────────────────────────────
+# ??? CRUD ?ы띁 ????????????????????????????????????????????????????????????????
 
 def upsert_tender(conn: sqlite3.Connection, record: dict) -> None:
     """
-    tenders 테이블 UPSERT.
-    기존 레코드가 있으면 NULL이 아닌 신규값으로만 덮어씁니다 (COALESCE 전략).
+    tenders ?뚯씠釉?UPSERT.
+    湲곗〈 ?덉퐫?쒓? ?덉쑝硫?NULL???꾨땶 ?좉퇋媛믪쑝濡쒕쭔 ??뼱?곷땲??(COALESCE ?꾨왂).
     """
     sql = """
     INSERT INTO tenders (
@@ -158,8 +158,8 @@ def upsert_tender(conn: sqlite3.Connection, record: dict) -> None:
 
 def upsert_reserve_price(conn: sqlite3.Connection, record: dict) -> None:
     """
-    reserve_prices 테이블 INSERT OR IGNORE.
-    동일 (notice_no, notice_ord, seq_no)는 중복 삽입하지 않습니다.
+    reserve_prices ?뚯씠釉?INSERT OR IGNORE.
+    ?숈씪 (notice_no, notice_ord, seq_no)??以묐났 ?쎌엯?섏? ?딆뒿?덈떎.
     """
     sql = """
     INSERT OR IGNORE INTO reserve_prices (
@@ -188,19 +188,19 @@ def fetch_training_data(
     date_end: Optional[str] = None,
 ) -> list[dict]:
     """
-    모델 학습에 사용할 유효 레코드를 반환합니다.
-    기본 조건: base_amount > 0, est_price > 0.
+    紐⑤뜽 ?숈뒿???ъ슜???좏슚 ?덉퐫?쒕? 諛섑솚?⑸땲??
+    湲곕낯 議곌굔: base_amount > 0, est_price > 0.
 
     Parameters
     ----------
-    filter_regions    : 지역 키워드 목록 (예: ["경기"]).  None/빈 리스트 = 전체.
-                        region 컬럼에 키워드를 LIKE 검색합니다.
-    filter_work_types : 공종명 키워드 목록 (예: ["조경시설물설치공사업"]).
-                        work_type 컬럼에 LIKE 검색합니다.
-                        (enrich_notices=True 로 수집한 경우에만 유효)
-    date_start        : 개찰일시 하한 (예: "2023-01-01").  None = 제한 없음.
-    date_end          : 개찰일시 상한 (예: "2023-01-31").  None = 제한 없음.
-                        날짜만 넘기면 자동으로 " 23:59:59" 를 붙여 해당 일 전체를 포함합니다.
+    filter_regions    : 吏???ㅼ썙??紐⑸줉 (?? ["寃쎄린"]).  None/鍮?由ъ뒪??= ?꾩껜.
+                        region 而щ읆???ㅼ썙?쒕? LIKE 寃?됲빀?덈떎.
+    filter_work_types : 怨듭쥌紐??ㅼ썙??紐⑸줉 (?? ["議곌꼍?쒖꽕臾쇱꽕移섍났?ъ뾽"]).
+                        work_type 而щ읆??LIKE 寃?됲빀?덈떎.
+                        (enrich_notices=True 濡??섏쭛??寃쎌슦?먮쭔 ?좏슚)
+    date_start        : 媛쒖같?쇱떆 ?섑븳 (?? "2023-01-01").  None = ?쒗븳 ?놁쓬.
+    date_end          : 媛쒖같?쇱떆 ?곹븳 (?? "2023-01-31").  None = ?쒗븳 ?놁쓬.
+                        ?좎쭨留??섍린硫??먮룞?쇰줈 " 23:59:59" 瑜?遺숈뿬 ?대떦 ???꾩껜瑜??ы븿?⑸땲??
     """
     conditions: list[str] = [
         "base_amount IS NOT NULL",
@@ -210,24 +210,24 @@ def fetch_training_data(
     ]
     params: list[Any] = []
 
-    # 지역 필터 (OR 조건 – 키워드 중 하나 포함)
+    # 吏???꾪꽣 (OR 議곌굔 ???ㅼ썙??以??섎굹 ?ы븿)
     if filter_regions:
         region_clauses = " OR ".join(["region LIKE ?"] * len(filter_regions))
         conditions.append(f"({region_clauses})")
         params.extend(f"%{r}%" for r in filter_regions)
 
-    # 공종 필터 (OR 조건)
+    # 怨듭쥌 ?꾪꽣 (OR 議곌굔)
     if filter_work_types:
         wt_clauses = " OR ".join(["work_type LIKE ?"] * len(filter_work_types))
         conditions.append(f"({wt_clauses})")
         params.extend(f"%{w}%" for w in filter_work_types)
 
-    # 날짜 범위 필터
+    # ?좎쭨 踰붿쐞 ?꾪꽣
     if date_start:
         conditions.append("open_datetime >= ?")
         params.append(str(date_start))
     if date_end:
-        # 날짜 문자열(10자)이면 해당 일의 끝까지 포함
+        # ?좎쭨 臾몄옄??10???대㈃ ?대떦 ?쇱쓽 ?앷퉴吏 ?ы븿
         end_val = str(date_end)
         if len(end_val) == 10:
             end_val = end_val + " 23:59:59"
@@ -248,37 +248,37 @@ def fetch_training_data(
     logger.info(
         "fetch_training_data: %d rows  (filter_regions=%s, filter_work_types=%s, date=%s~%s)",
         len(rows),
-        filter_regions or "전체",
-        filter_work_types or "전체",
+        filter_regions or "?꾩껜",
+        filter_work_types or "?꾩껜",
         date_start or "-",
         date_end or "-",
     )
     return [dict(r) for r in rows]
 
 
-# ─── my_bids 스키마 ───────────────────────────────────────────────────────────
+# ??? my_bids ?ㅽ궎留????????????????????????????????????????????????????????????
 
 MY_BIDS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS my_bids (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    notice_no        TEXT    NOT NULL UNIQUE,   -- 입찰공고번호
-    notice_name      TEXT,                      -- 공고명
-    org_name         TEXT,                      -- 발주기관명
-    region           TEXT,                      -- 지역
-    work_type        TEXT,                      -- 업종(공종)
-    base_amount      REAL,                      -- 기초금액 (원)
-    lower_rate       REAL,                      -- 낙찰하한율 (%)
-    bid_deadline     TEXT,                      -- 입찰 마감일시
-    open_datetime    TEXT,                      -- 개찰예정일시
-    my_bid_amount    REAL,                      -- 내 투찰금액 (원)
-    my_bid_rate      REAL,                      -- 내 투찰율 (%)
-    recommended_amt  REAL,                      -- 시스템 추천 투찰가
-    mc_valid_pct     REAL,                      -- 추천 시 Monte Carlo 유효확률
+    notice_no        TEXT    NOT NULL UNIQUE,   -- ?낆같怨듦퀬踰덊샇
+    notice_name      TEXT,                      -- 怨듦퀬紐?
+    org_name         TEXT,                      -- 諛쒖＜湲곌?紐?
+    region           TEXT,                      -- 吏??
+    work_type        TEXT,                      -- ?낆쥌(怨듭쥌)
+    base_amount      REAL,                      -- 湲곗큹湲덉븸 (??
+    lower_rate       REAL,                      -- ?숈같?섑븳??(%)
+    bid_deadline     TEXT,                      -- ?낆같 留덇컧?쇱떆
+    open_datetime    TEXT,                      -- 媛쒖같?덉젙?쇱떆
+    my_bid_amount    REAL,                      -- ???ъ같湲덉븸 (??
+    my_bid_rate      REAL,                      -- ???ъ같??(%)
+    recommended_amt  REAL,                      -- ?쒖뒪??異붿쿇 ?ъ같媛
+    mc_valid_pct     REAL,                      -- 異붿쿇 ??Monte Carlo ?좏슚?뺣쪧
     status           TEXT    DEFAULT 'pending', -- pending / won / lost / invalid
-    actual_win_amt   REAL,                      -- 실제 낙찰금액 (결과 확인 후)
-    actual_lower_amt REAL,                      -- 실제 하한금액 (결과 확인 후)
-    is_my_win        INTEGER DEFAULT 0,         -- 내가 낙찰 여부 (1=낙찰)
-    memo             TEXT,                      -- 메모
+    actual_win_amt   REAL,                      -- ?ㅼ젣 ?숈같湲덉븸 (寃곌낵 ?뺤씤 ??
+    actual_lower_amt REAL,                      -- ?ㅼ젣 ?섑븳湲덉븸 (寃곌낵 ?뺤씤 ??
+    is_my_win        INTEGER DEFAULT 0,         -- ?닿? ?숈같 ?щ? (1=?숈같)
+    memo             TEXT,                      -- 硫붾え
     registered_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
     updated_at       TEXT    DEFAULT CURRENT_TIMESTAMP
 );
@@ -291,7 +291,7 @@ CREATE INDEX IF NOT EXISTS idx_mybids_open
 
 
 def init_my_bids(db_path: str = DB_PATH) -> None:
-    """my_bids 테이블을 생성합니다 (이미 존재하면 무시)."""
+    """my_bids ?뚯씠釉붿쓣 ?앹꽦?⑸땲??(?대? 議댁옱?섎㈃ 臾댁떆)."""
     with db_session(db_path) as conn:
         conn.executescript(MY_BIDS_SCHEMA_SQL)
     logger.info("my_bids initialized: %s", db_path)
@@ -299,9 +299,9 @@ def init_my_bids(db_path: str = DB_PATH) -> None:
 
 def upsert_my_bid(conn: sqlite3.Connection, record: dict) -> int:
     """
-    my_bids 테이블에 투찰 정보를 등록 또는 업데이트합니다.
-    notice_no가 UNIQUE이므로 재등록 시 기존 레코드를 덮어씁니다.
-    반환: rowid
+    my_bids ?뚯씠釉붿뿉 ?ъ같 ?뺣낫瑜??깅줉 ?먮뒗 ?낅뜲?댄듃?⑸땲??
+    notice_no媛 UNIQUE?대?濡??щ벑濡???湲곗〈 ?덉퐫?쒕? ??뼱?곷땲??
+    諛섑솚: rowid
     """
     sql = """
     INSERT INTO my_bids (
@@ -346,7 +346,7 @@ def upsert_my_bid(conn: sqlite3.Connection, record: dict) -> int:
 
 
 def get_my_bids(conn: sqlite3.Connection) -> list[dict]:
-    """모든 my_bids 레코드를 개찰예정일시 내림차순으로 반환합니다."""
+    """紐⑤뱺 my_bids ?덉퐫?쒕? 媛쒖같?덉젙?쇱떆 ?대┝李⑥닚?쇰줈 諛섑솚?⑸땲??"""
     rows = conn.execute("""
         SELECT * FROM my_bids ORDER BY open_datetime DESC NULLS LAST
     """).fetchall()
@@ -354,7 +354,7 @@ def get_my_bids(conn: sqlite3.Connection) -> list[dict]:
 
 
 def get_my_bid(conn: sqlite3.Connection, notice_no: str) -> Optional[dict]:
-    """공고번호로 my_bid 단건 조회."""
+    """怨듦퀬踰덊샇濡?my_bid ?④굔 議고쉶."""
     row = conn.execute(
         "SELECT * FROM my_bids WHERE notice_no = ?", (notice_no,)
     ).fetchone()
@@ -362,7 +362,7 @@ def get_my_bid(conn: sqlite3.Connection, notice_no: str) -> Optional[dict]:
 
 
 def get_pending_my_bids(conn: sqlite3.Connection) -> list[dict]:
-    """status='pending'이고 open_datetime이 과거인 레코드만 반환합니다."""
+    """status='pending'?닿퀬 open_datetime??怨쇨굅???덉퐫?쒕쭔 諛섑솚?⑸땲??"""
     rows = conn.execute("""
         SELECT * FROM my_bids
         WHERE status = 'pending'
@@ -381,7 +381,7 @@ def update_my_bid_result(
     actual_lower_amt: Optional[float] = None,
     is_my_win: int = 0,
 ) -> None:
-    """투찰 결과를 업데이트합니다."""
+    """?ъ같 寃곌낵瑜??낅뜲?댄듃?⑸땲??"""
     conn.execute("""
         UPDATE my_bids SET
             status          = ?,
@@ -394,12 +394,12 @@ def update_my_bid_result(
 
 
 def delete_my_bid(conn: sqlite3.Connection, bid_id: int) -> None:
-    """my_bid 레코드를 삭제합니다."""
+    """my_bid ?덉퐫?쒕? ??젣?⑸땲??"""
     conn.execute("DELETE FROM my_bids WHERE id = ?", (bid_id,))
 
 
 def get_db_stats(conn: sqlite3.Connection) -> dict:
-    """DB 현황 요약 반환."""
+    """DB ?꾪솴 ?붿빟 諛섑솚."""
     stats = {}
     stats["total_tenders"] = conn.execute("SELECT COUNT(*) FROM tenders").fetchone()[0]
     stats["tenders_with_est_price"] = conn.execute(
@@ -416,3 +416,4 @@ def get_db_stats(conn: sqlite3.Connection) -> dict:
     ).fetchone()
     stats["open_dt_min"], stats["open_dt_max"] = row[0], row[1]
     return stats
+

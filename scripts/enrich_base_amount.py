@@ -1,15 +1,15 @@
 """
 enrich_base_amount.py
 =====================
-base_amount(기초금액)이 없는 레코드를 대상으로
-입찰공고 API(getBidPblancListInfoCnstwk)를 공고번호별로 재호출하여
-bssamt(기초금액), work_type(주공종명), lower_rate(낙찰하한율) 등을 보완합니다.
+base_amount(湲곗큹湲덉븸)???녿뒗 ?덉퐫?쒕? ??곸쑝濡?
+?낆같怨듦퀬 API(getBidPblancListInfoCnstwk)瑜?怨듦퀬踰덊샇蹂꾨줈 ?ы샇異쒗븯??
+bssamt(湲곗큹湲덉븸), work_type(二쇨났醫낅챸), lower_rate(?숈같?섑븳?? ?깆쓣 蹂댁셿?⑸땲??
 
-수집 완료 후 자동으로 경기 지역 전체 재학습을 실행합니다.
+?섏쭛 ?꾨즺 ???먮룞?쇰줈 寃쎄린 吏???꾩껜 ?ы븰?듭쓣 ?ㅽ뻾?⑸땲??
 
-실행 방법:
+?ㅽ뻾 諛⑸쾿:
     python3 enrich_base_amount.py
-    (nohup으로 백그라운드 실행 권장)
+    (nohup?쇰줈 諛깃렇?쇱슫???ㅽ뻾 沅뚯옣)
 """
 
 import sqlite3
@@ -18,15 +18,15 @@ import sys
 import time
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).parent.resolve()
-sys.path.insert(0, str(PROJECT_DIR))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
 
-from config import DB_PATH, MODEL_PATH
-from db import get_connection, upsert_tender
-from api_client import fetch_bid_notice_by_no
-from ingest import normalise_bid_notice_item
+from auctionmaster.config import DB_PATH, MODEL_PATH
+from auctionmaster.db import get_connection, upsert_tender
+from auctionmaster.api_client import fetch_bid_notice_by_no
+from auctionmaster.ingest import normalise_bid_notice_item
 
-LOG_FILE = str(PROJECT_DIR / "enrich_base_amount.log")
+LOG_FILE = str(REPO_ROOT / "enrich_base_amount.log")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -37,20 +37,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ── 설정 ────────────────────────────────────────────────────────────────────
-SLEEP_OK      = 0.25   # 정상 요청 후 대기(초)
-SLEEP_EMPTY   = 0.5    # 빈 응답 후 대기(초)
-SLEEP_429     = 90     # 429 Too Many Requests 대기(초)
-SLEEP_ERROR   = 5      # 기타 오류 후 대기(초)
-BATCH_COMMIT  = 200    # N건마다 커밋
-LOG_INTERVAL  = 500    # N건마다 진행 상황 로그
-RETRY_429_MAX = 5      # 429 연속 발생 시 최대 재시도
+# ?? ?ㅼ젙 ????????????????????????????????????????????????????????????????????
+SLEEP_OK      = 0.25   # ?뺤긽 ?붿껌 ???湲?珥?
+SLEEP_EMPTY   = 0.5    # 鍮??묐떟 ???湲?珥?
+SLEEP_429     = 90     # 429 Too Many Requests ?湲?珥?
+SLEEP_ERROR   = 5      # 湲고? ?ㅻ쪟 ???湲?珥?
+BATCH_COMMIT  = 200    # N嫄대쭏??而ㅻ컠
+LOG_INTERVAL  = 500    # N嫄대쭏??吏꾪뻾 ?곹솴 濡쒓렇
+RETRY_429_MAX = 5      # 429 ?곗냽 諛쒖깮 ??理쒕? ?ъ떆??
 
 
 def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
     conn = get_connection(db_path)
 
-    # ── 대상: est_price는 있지만 base_amount가 없는 레코드 ─────────────────
+    # ?? ??? est_price???덉?留?base_amount媛 ?녿뒗 ?덉퐫???????????????????
     rows = conn.execute("""
         SELECT notice_no, notice_ord, open_datetime
         FROM tenders
@@ -60,8 +60,8 @@ def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
     """).fetchall()
 
     total = len(rows)
-    logger.info("기초금액 수집 대상: %d건", total)
-    logger.info("예상 소요시간: 약 %.0f분 (건당 %.2f초 기준)",
+    logger.info("Base amount enrichment target: %d records", total)
+    logger.info("?덉긽 ?뚯슂?쒓컙: ??%.0f遺?(嫄대떦 %.2f珥?湲곗?)",
                 total * SLEEP_OK / 60, SLEEP_OK)
 
     success    = 0
@@ -74,12 +74,12 @@ def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
 
         if i % LOG_INTERVAL == 0 or i == 1:
             pct = i / total * 100
-            logger.info("[%d/%d  %.1f%%] 성공:%d 빈응답:%d 실패:%d",
+            logger.info("[%d/%d  %.1f%%] ?깃났:%d 鍮덉쓳??%d ?ㅽ뙣:%d",
                         i, total, pct, success, empty, fail)
 
         try:
             items = fetch_bid_notice_by_no(notice_no, max_retries=1)
-            cnt_429 = 0  # 성공했으면 429 카운터 리셋
+            cnt_429 = 0  # ?깃났?덉쑝硫?429 移댁슫??由ъ뀑
 
             if not items:
                 empty += 1
@@ -100,7 +100,7 @@ def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
 
             if i % BATCH_COMMIT == 0:
                 conn.commit()
-                logger.info("커밋: %d건 처리됨", i)
+                logger.info("Commit checkpoint after %d rows", i)
 
             time.sleep(SLEEP_OK)
 
@@ -110,11 +110,11 @@ def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
             if "429" in err_str or "Too Many" in err_str or "rate" in err_str.lower():
                 cnt_429 += 1
                 wait = SLEEP_429 * min(cnt_429, RETRY_429_MAX)
-                logger.warning("429 레이트 리밋 (#%d) – %d초 대기 후 재시도...",
+                logger.warning("429 ?덉씠??由щ컠 (#%d) ??%d珥??湲????ъ떆??..",
                                cnt_429, wait)
                 conn.commit()
                 time.sleep(wait)
-                # 현재 공고 재시도
+                # ?꾩옱 怨듦퀬 ?ъ떆??
                 try:
                     items2 = fetch_bid_notice_by_no(notice_no, max_retries=1)
                     if items2:
@@ -131,7 +131,7 @@ def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
                 except Exception:
                     fail += 1
             else:
-                logger.debug("오류 [%s]: %s", notice_no, e)
+                logger.debug("?ㅻ쪟 [%s]: %s", notice_no, e)
                 fail += 1
                 time.sleep(SLEEP_ERROR)
 
@@ -139,34 +139,36 @@ def run(db_path: str = DB_PATH, retrain: bool = True) -> dict:
     conn.close()
 
     logger.info("=" * 60)
-    logger.info("기초금액 수집 완료")
-    logger.info("  성공:  %d건", success)
-    logger.info("  빈응답: %d건", empty)
-    logger.info("  실패:  %d건", fail)
-    logger.info("  전체:  %d건", total)
+    logger.info("Base amount enrichment complete")
+    logger.info("  success: %d", success)
+    logger.info("  empty:   %d", empty)
+    logger.info("  fail:    %d", fail)
+    logger.info("  total:   %d", total)
     logger.info("=" * 60)
 
-    # ── 자동 재학습 ────────────────────────────────────────────────────────
+    # ?? ?먮룞 ?ы븰??????????????????????????????????????????????????????????
     if retrain and success > 0:
-        logger.info("자동 재학습 시작 (경기 지역 전체)...")
-        from train import run_train
+        logger.info("?먮룞 ?ы븰???쒖옉 (寃쎄린 吏???꾩껜)...")
+        from auctionmaster.train import run_train
         bundle = run_train(
             db_path=db_path,
             model_path=MODEL_PATH,
-            filter_regions=["경기"],
+            filter_regions=["寃쎄린"],
             filter_work_types=[],
         )
         if bundle:
             s = bundle["train_stats"]
-            logger.info("재학습 완료: Train=%d  Test=%d  MAE=%.5f  RMSE=%.5f  유효율=%.1f%%",
+            logger.info("?ы븰???꾨즺: Train=%d  Test=%d  MAE=%.5f  RMSE=%.5f  ?좏슚??%.1f%%",
                         s["n_train"], s["n_test"],
                         s.get("test_mae", 0), s.get("test_rmse", 0),
                         s.get("sim_valid_rate", 0) * 100)
         else:
-            logger.warning("재학습 실패 (데이터 부족 가능)")
+            logger.warning("?ы븰???ㅽ뙣 (?곗씠??遺議?媛??")
 
     return {"success": success, "empty": empty, "fail": fail, "total": total}
 
 
 if __name__ == "__main__":
     run()
+
+

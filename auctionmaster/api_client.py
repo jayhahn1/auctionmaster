@@ -1,22 +1,22 @@
 """
 api_client.py
 =============
-나라장터 OpenAPI HTTP 클라이언트.
+?섎씪?ν꽣 OpenAPI HTTP ?대씪?댁뼵??
 
-특징:
-  - 지수 백오프(exponential backoff) 재시도
-  - JSON 응답 파싱 (type=json 파라미터 사용)
-  - XML 응답 폴백 파싱
-  - 페이지네이션 자동 처리 (totalCount 기반)
-  - 30 tps 초과 방지를 위한 요청 간격 제어
-  - 응답 resultCode 검사 및 경고
+?뱀쭠:
+  - 吏??諛깆삤??exponential backoff) ?ъ떆??
+  - JSON ?묐떟 ?뚯떛 (type=json ?뚮씪誘명꽣 ?ъ슜)
+  - XML ?묐떟 ?대갚 ?뚯떛
+  - ?섏씠吏?ㅼ씠???먮룞 泥섎━ (totalCount 湲곕컲)
+  - 30 tps 珥덇낵 諛⑹?瑜??꾪븳 ?붿껌 媛꾧꺽 ?쒖뼱
+  - ?묐떟 resultCode 寃??諛?寃쎄퀬
 
-API 응답 구조 (JSON):
+API ?묐떟 援ъ“ (JSON):
   {
     "response": {
-      "header": {"resultCode": "00", "resultMsg": "정상"},
+      "header": {"resultCode": "00", "resultMsg": "?뺤긽"},
       "body": {
-        "items": {"item": [{...}, ...]},   ← 복수 건
+        "items": {"item": [{...}, ...]},   ??蹂듭닔 嫄?
         "numOfRows": 100,
         "pageNo": 1,
         "totalCount": 374
@@ -33,8 +33,7 @@ from typing import Any, Generator, Optional
 
 import requests
 
-from config import (
-    API_KEY,
+from auctionmaster.config import (
     BID_NOTICE_BASE_URL,
     BID_RESULT_BASE_URL,
     MAX_RETRIES,
@@ -47,22 +46,23 @@ from config import (
     RATE_LIMIT_DELAY,
     REQUEST_TIMEOUT,
     RETRY_BACKOFF_BASE,
+    require_api_key,
 )
 
 logger = logging.getLogger(__name__)
 
 
-# ─── 응답 파싱 헬퍼 ───────────────────────────────────────────────────────────
+# ??? ?묐떟 ?뚯떛 ?ы띁 ???????????????????????????????????????????????????????????
 
 def _xml_to_dict(element: ET.Element) -> Any:
-    """ElementTree Element를 dict/list/str로 변환합니다."""
+    """ElementTree Element瑜?dict/list/str濡?蹂?섑빀?덈떎."""
     children = list(element)
     if not children:
         return element.text or ""
-    # 동일 태그 이름이 여러 개면 list로
+    # ?숈씪 ?쒓렇 ?대쫫???щ윭 媛쒕㈃ list濡?
     tags = [c.tag for c in children]
     if len(tags) != len(set(tags)):
-        # 중복 태그 → list
+        # 以묐났 ?쒓렇 ??list
         result: dict[str, Any] = {}
         for child in children:
             key = child.tag
@@ -78,7 +78,7 @@ def _xml_to_dict(element: ET.Element) -> Any:
 
 
 def _parse_xml_response(text: str) -> Optional[dict]:
-    """XML 응답 텍스트를 dict로 변환합니다."""
+    """XML ?묐떟 ?띿뒪?몃? dict濡?蹂?섑빀?덈떎."""
     try:
         root = ET.fromstring(text)
         return _xml_to_dict(root)
@@ -89,10 +89,10 @@ def _parse_xml_response(text: str) -> Optional[dict]:
 
 def _extract_body(data: dict) -> Optional[dict]:
     """
-    JSON 응답 봉투(envelope)에서 body를 꺼냅니다.
-    지원 형식:
+    JSON ?묐떟 遊됲닾(envelope)?먯꽌 body瑜?爰쇰깄?덈떎.
+    吏???뺤떇:
       {"response": {"header": ..., "body": ...}}
-      {"header": ..., "body": ...}           ← 일부 엔드포인트
+      {"header": ..., "body": ...}           ???쇰? ?붾뱶?ъ씤??
     """
     if "response" in data:
         data = data["response"]
@@ -102,7 +102,7 @@ def _extract_body(data: dict) -> Optional[dict]:
 
     if code not in ("00", "0"):
         logger.warning("API resultCode=%s resultMsg=%s", code, msg)
-        # 30 = 서비스 오류, 99 = 일시 중지 → 재시도 대상으로 None 반환
+        # 30 = ?쒕퉬???ㅻ쪟, 99 = ?쇱떆 以묒? ???ъ떆????곸쑝濡?None 諛섑솚
         if code in ("30", "99", "12"):
             return None
 
@@ -111,12 +111,12 @@ def _extract_body(data: dict) -> Optional[dict]:
 
 def _extract_items(body: dict) -> list[dict]:
     """
-    body.items 를 list[dict] 로 정규화합니다.
+    body.items 瑜?list[dict] 濡??뺢퇋?뷀빀?덈떎.
 
-    API 응답 구조는 버전/엔드포인트에 따라 두 가지 형태가 존재합니다:
-      형태 A (현재 JSON):  body["items"] = [{...}, ...]          ← 직접 list
-      형태 B (XML 변환):   body["items"] = {"item": [{...},...]} ← 중첩 dict
-    양쪽을 모두 처리합니다.
+    API ?묐떟 援ъ“??踰꾩쟾/?붾뱶?ъ씤?몄뿉 ?곕씪 ??媛吏 ?뺥깭媛 議댁옱?⑸땲??
+      ?뺥깭 A (?꾩옱 JSON):  body["items"] = [{...}, ...]          ??吏곸젒 list
+      ?뺥깭 B (XML 蹂??:   body["items"] = {"item": [{...},...]} ??以묒꺽 dict
+    ?묒そ??紐⑤몢 泥섎━?⑸땲??
     """
     if not body:
         return []
@@ -124,11 +124,11 @@ def _extract_items(body: dict) -> list[dict]:
     if not items_node:
         return []
 
-    # 형태 A: items가 이미 list
+    # ?뺥깭 A: items媛 ?대? list
     if isinstance(items_node, list):
         return [i for i in items_node if isinstance(i, dict)]
 
-    # 형태 B: items가 dict → .item 키 접근
+    # ?뺥깭 B: items媛 dict ??.item ???묎렐
     if isinstance(items_node, dict):
         raw = items_node.get("item", [])
         if isinstance(raw, dict):
@@ -139,7 +139,7 @@ def _extract_items(body: dict) -> list[dict]:
     return []
 
 
-# ─── 핵심 HTTP 요청 ───────────────────────────────────────────────────────────
+# ??? ?듭떖 HTTP ?붿껌 ???????????????????????????????????????????????????????????
 
 def _request_with_retry(
     url: str,
@@ -147,19 +147,19 @@ def _request_with_retry(
     max_retries: Optional[int] = None,
 ) -> Optional[dict]:
     """
-    지수 백오프 재시도를 포함한 GET 요청.
-    성공 시 파싱된 dict, 실패 시 None을 반환합니다.
+    吏??諛깆삤???ъ떆?꾨? ?ы븿??GET ?붿껌.
+    ?깃났 ???뚯떛??dict, ?ㅽ뙣 ??None??諛섑솚?⑸땲??
 
     Parameters
     ----------
-    max_retries : 재시도 횟수 상한 (None이면 config.MAX_RETRIES 사용).
-                  공고번호별 단건 조회처럼 데이터 미존재가 정상인 경우 1을 전달하면
-                  실패 즉시 포기하여 대기 시간 낭비를 방지합니다.
+    max_retries : ?ъ떆???잛닔 ?곹븳 (None?대㈃ config.MAX_RETRIES ?ъ슜).
+                  怨듦퀬踰덊샇蹂??④굔 議고쉶泥섎읆 ?곗씠??誘몄〈?ш? ?뺤긽??寃쎌슦 1???꾨떖?섎㈃
+                  ?ㅽ뙣 利됱떆 ?ш린?섏뿬 ?湲??쒓컙 ??퉬瑜?諛⑹??⑸땲??
     """
     retries = MAX_RETRIES if max_retries is None else max_retries
 
-    # ServiceKey와 type은 항상 포함
-    full_params = {**params, "ServiceKey": API_KEY, "type": "json"}
+    # ServiceKey? type? ??긽 ?ы븿
+    full_params = {**params, "ServiceKey": require_api_key(), "type": "json"}
 
     for attempt in range(1, retries + 1):
         try:
@@ -168,14 +168,14 @@ def _request_with_retry(
 
             content_type = resp.headers.get("Content-Type", "").lower()
 
-            # ── JSON 파싱 시도 ───────────────────────────────────────────────
+            # ?? JSON ?뚯떛 ?쒕룄 ???????????????????????????????????????????????
             try:
                 data = resp.json()
                 return data
             except (json.JSONDecodeError, ValueError):
                 pass
 
-            # ── XML 폴백 ─────────────────────────────────────────────────────
+            # ?? XML ?대갚 ?????????????????????????????????????????????????????
             if "xml" in content_type or resp.text.lstrip().startswith("<"):
                 logger.debug("Falling back to XML parser for %s", url)
                 parsed = _parse_xml_response(resp.text)
@@ -191,7 +191,7 @@ def _request_with_retry(
         except requests.exceptions.HTTPError as exc:
             status = exc.response.status_code if exc.response else "?"
             logger.warning("HTTP %s on attempt %d/%d: %s", status, attempt, retries, url)
-            if status in (400, 401, 403):  # 재시도 불필요
+            if status in (400, 401, 403):  # ?ъ떆??遺덊븘??
                 logger.error("Non-retryable HTTP %s. Check API key or URL.", status)
                 return None
 
@@ -204,7 +204,7 @@ def _request_with_retry(
 
         if attempt < retries:
             delay = RETRY_BACKOFF_BASE ** (attempt - 1)
-            logger.info("  Retrying in %.1f s …", delay)
+            logger.info("  Retrying in %.1f s", delay)
             time.sleep(delay)
 
     if retries > 1:
@@ -212,7 +212,7 @@ def _request_with_retry(
     return None
 
 
-# ─── 페이지네이션 공통 생성기 ─────────────────────────────────────────────────
+# ??? ?섏씠吏?ㅼ씠??怨듯넻 ?앹꽦湲??????????????????????????????????????????????????
 
 def fetch_all_pages(
     base_url: str,
@@ -222,16 +222,16 @@ def fetch_all_pages(
     max_retries: Optional[int] = None,
 ) -> Generator[dict, None, None]:
     """
-    지정된 API 오퍼레이션의 모든 페이지를 순회하며 각 item을 yield합니다.
+    吏?뺣맂 API ?ㅽ띁?덉씠?섏쓽 紐⑤뱺 ?섏씠吏瑜??쒗쉶?섎ŉ 媛?item??yield?⑸땲??
 
     Parameters
     ----------
-    base_url    : 서비스 기본 URL (BID_NOTICE_BASE_URL 또는 BID_RESULT_BASE_URL)
-    operation   : 오퍼레이션 영문명
-    params      : 쿼리 파라미터 (ServiceKey, type 제외)
-    page_size   : 페이지당 건수 (기본 PAGE_SIZE)
-    max_retries : 요청당 최대 재시도 횟수 (None이면 MAX_RETRIES 사용).
-                  공고번호별 단건 조회는 1 을 전달하면 빠르게 포기합니다.
+    base_url    : ?쒕퉬??湲곕낯 URL (BID_NOTICE_BASE_URL ?먮뒗 BID_RESULT_BASE_URL)
+    operation   : ?ㅽ띁?덉씠???곷Ц紐?
+    params      : 荑쇰━ ?뚮씪誘명꽣 (ServiceKey, type ?쒖쇅)
+    page_size   : ?섏씠吏??嫄댁닔 (湲곕낯 PAGE_SIZE)
+    max_retries : ?붿껌??理쒕? ?ъ떆???잛닔 (None?대㈃ MAX_RETRIES ?ъ슜).
+                  怨듦퀬踰덊샇蹂??④굔 議고쉶??1 ???꾨떖?섎㈃ 鍮좊Ⅴ寃??ш린?⑸땲??
     """
     url      = f"{base_url}/{operation}"
     page     = 1
@@ -241,7 +241,7 @@ def fetch_all_pages(
     while True:
         req_params = {**params, "numOfRows": page_size, "pageNo": page}
 
-        # API rate limit 준수
+        # API rate limit 以??
         time.sleep(RATE_LIMIT_DELAY)
 
         data = _request_with_retry(url, req_params, max_retries=max_retries)
@@ -254,7 +254,7 @@ def fetch_all_pages(
             logger.warning("[%s] Empty/error body at page %d.", operation, page)
             break
 
-        # 첫 페이지에서 totalCount 확인
+        # 泥??섏씠吏?먯꽌 totalCount ?뺤씤
         if total is None:
             try:
                 total = int(body.get("totalCount", 0) or 0)
@@ -282,13 +282,13 @@ def fetch_all_pages(
         page += 1
 
 
-# ─── 도메인별 편의 함수 ───────────────────────────────────────────────────────
+# ??? ?꾨찓?몃퀎 ?몄쓽 ?⑥닔 ???????????????????????????????????????????????????????
 
 def fetch_openg_result_list(bgn_dt: str, end_dt: str) -> Generator[dict, None, None]:
     """
-    개찰결과 공사 목록 조회 (inqryDiv=3: 개찰일시 기준)
+    媛쒖같寃곌낵 怨듭궗 紐⑸줉 議고쉶 (inqryDiv=3: 媛쒖같?쇱떆 湲곗?)
     bgn_dt, end_dt: "YYYYMMDDHHMM"
-    반환 주요 필드: bidNtceNo, bidNtceOrd, bidNtceNm, opengDt,
+    諛섑솚 二쇱슂 ?꾨뱶: bidNtceNo, bidNtceOrd, bidNtceNm, opengDt,
                    prtcptCnum, opengCorpInfo, progrsDivCdNm, ntceInsttNm
     """
     params = {"inqryDiv": "3", "inqryBgnDt": bgn_dt, "inqryEndDt": end_dt}
@@ -299,11 +299,11 @@ def fetch_reserve_price_detail_by_date(
     bgn_dt: str, end_dt: str
 ) -> Generator[dict, None, None]:
     """
-    개찰결과 공사 예비가격상세 목록 조회 (inqryDiv=1: 입력일시 기준)
+    媛쒖같寃곌낵 怨듭궗 ?덈퉬媛寃⑹긽??紐⑸줉 議고쉶 (inqryDiv=1: ?낅젰?쇱떆 湲곗?)
     bgn_dt, end_dt: "YYYYMMDDHHMM"
-    반환 주요 필드: bidNtceNo, bidNtceOrd, plnprc(예정가격), bssamt(기초금액),
-                   compnoRsrvtnPrceSno(순번), bsisPlnprc(기초예정가격),
-                   drwtYn(추첨여부), drwtNum(추첨횟수), rlOpengDt
+    諛섑솚 二쇱슂 ?꾨뱶: bidNtceNo, bidNtceOrd, plnprc(?덉젙媛寃?, bssamt(湲곗큹湲덉븸),
+                   compnoRsrvtnPrceSno(?쒕쾲), bsisPlnprc(湲곗큹?덉젙媛寃?,
+                   drwtYn(異붿꺼?щ?), drwtNum(異붿꺼?잛닔), rlOpengDt
     """
     params = {"inqryDiv": "1", "inqryBgnDt": bgn_dt, "inqryEndDt": end_dt}
     yield from fetch_all_pages(BID_RESULT_BASE_URL, OP_PREPAR_CNSTWK, params)
@@ -313,12 +313,12 @@ def fetch_reserve_price_detail_by_notice(
     notice_no: str,
 ) -> Generator[dict, None, None]:
     """
-    예비가격상세 – 공고번호 지정 (inqryDiv=2)
-    특정 공고의 예비가격 상세를 조회할 때 사용합니다.
+    ?덈퉬媛寃⑹긽????怨듦퀬踰덊샇 吏??(inqryDiv=2)
+    ?뱀젙 怨듦퀬???덈퉬媛寃??곸꽭瑜?議고쉶?????ъ슜?⑸땲??
 
-    ★ max_retries=1: 예비가격이 없는 공고(복수예가 미적용, 데이터 부재 등)는
-      API가 즉시 오류/빈 응답을 반환하므로 재시도 없이 건너뜁니다.
-      날짜범위 조회(fetch_reserve_price_detail_by_date)는 MAX_RETRIES 유지.
+    ??max_retries=1: ?덈퉬媛寃⑹씠 ?녿뒗 怨듦퀬(蹂듭닔?덇? 誘몄쟻?? ?곗씠??遺??????
+      API媛 利됱떆 ?ㅻ쪟/鍮??묐떟??諛섑솚?섎?濡??ъ떆???놁씠 嫄대꼫?곷땲??
+      ?좎쭨踰붿쐞 議고쉶(fetch_reserve_price_detail_by_date)??MAX_RETRIES ?좎?.
     """
     params = {"inqryDiv": "2", "bidNtceNo": notice_no}
     yield from fetch_all_pages(
@@ -328,9 +328,9 @@ def fetch_reserve_price_detail_by_notice(
 
 def fetch_award_list(bgn_dt: str, end_dt: str) -> Generator[dict, None, None]:
     """
-    낙찰된 목록 현황 공사 조회 (inqryDiv=3: 개찰일시 기준)
+    ?숈같??紐⑸줉 ?꾪솴 怨듭궗 議고쉶 (inqryDiv=3: 媛쒖같?쇱떆 湲곗?)
     bgn_dt, end_dt: "YYYYMMDDHHMM"
-    반환 주요 필드: bidNtceNo, bidNtceOrd, bidNtceNm, prtcptCnum,
+    諛섑솚 二쇱슂 ?꾨뱶: bidNtceNo, bidNtceOrd, bidNtceNm, prtcptCnum,
                    bidwinnrNm, sucsfbidAmt, sucsfbidRate, rlOpengDt, dminsttNm
     """
     params = {"inqryDiv": "3", "inqryBgnDt": bgn_dt, "inqryEndDt": end_dt}
@@ -341,11 +341,11 @@ def fetch_bid_notice_list(
     bgn_dt: str, end_dt: str, page_size: int = PAGE_SIZE
 ) -> Generator[dict, None, None]:
     """
-    입찰공고 공사 목록 조회 (inqryDiv=1: 등록일시 기준)
-    지역명(cnstrtsiteRgnNm), 주공종명(mainCnsttyNm), 낙찰하한율(sucsfbidLwltRate)
-    enrichment 목적으로 사용합니다.
+    ?낆같怨듦퀬 怨듭궗 紐⑸줉 議고쉶 (inqryDiv=1: ?깅줉?쇱떆 湲곗?)
+    吏??챸(cnstrtsiteRgnNm), 二쇨났醫낅챸(mainCnsttyNm), ?숈같?섑븳??sucsfbidLwltRate)
+    enrichment 紐⑹쟻?쇰줈 ?ъ슜?⑸땲??
 
-    page_size: 페이지당 건수. 실시간 크롤링 시 999 를 권장 (API 호출 횟수 1/10 감소).
+    page_size: ?섏씠吏??嫄댁닔. ?ㅼ떆媛??щ·留???999 瑜?沅뚯옣 (API ?몄텧 ?잛닔 1/10 媛먯냼).
     """
     params = {"inqryDiv": "1", "inqryBgnDt": bgn_dt, "inqryEndDt": end_dt}
     yield from fetch_all_pages(BID_NOTICE_BASE_URL, OP_BID_CNSTWK, params,
@@ -354,9 +354,10 @@ def fetch_bid_notice_list(
 
 def fetch_bid_notice_by_no(notice_no: str, max_retries: int = 1) -> list[dict]:
     """
-    입찰공고 공사 단건 조회 (inqryDiv=2: 공고번호 기준)
-    max_retries=1: 데이터 없는 공고는 즉시 스킵 (기본값)
+    ?낆같怨듦퀬 怨듭궗 ?④굔 議고쉶 (inqryDiv=2: 怨듦퀬踰덊샇 湲곗?)
+    max_retries=1: ?곗씠???녿뒗 怨듦퀬??利됱떆 ?ㅽ궢 (湲곕낯媛?
     """
     params = {"inqryDiv": "2", "bidNtceNo": notice_no}
     return list(fetch_all_pages(BID_NOTICE_BASE_URL, OP_BID_CNSTWK, params,
                                 max_retries=max_retries))
+

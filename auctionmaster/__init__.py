@@ -1,0 +1,2 @@
+"""AuctionMaster package."""
+

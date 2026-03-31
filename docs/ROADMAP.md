@@ -1,0 +1,50 @@
+# Roadmap
+
+## Direction
+
+The project is moving from a promising prototype into an operational decision-support product.
+
+## Phase 1: Stability And Documentation
+
+- complete repository cleanup
+- remove hidden assumptions from the root directory
+- document commands, file ownership, and operating rules
+- make setup reproducible for a new developer
+
+## Phase 2: Data And Validation
+
+- formalize data quality checks
+- record build and training metadata
+- add time-based validation and drift review
+- make recommendation performance measurable
+
+## Phase 3: Modeling Upgrade
+
+- improve categorical handling
+- calibrate uncertainty more rigorously
+- evolve from pure price prediction to decision-quality optimization
+- tune risk controls with backtests
+
+## Phase 4: Productization
+
+- simplify Streamlit operator flows
+- strengthen recommendation explainability
+- support monitoring, retraining, and comparison in one workflow
+- improve handoff quality for multi-agent collaboration
+
+## Phase 5: Closed Loop Operations
+
+- connect recommendations to actual bid outcomes
+- track acceptance rate, invalid rate, and post-bid performance
+- use real outcomes to refine strategy and model policy
+
+## Current Priority
+
+The current change set starts Phase 1 by introducing:
+
+- package structure
+- script separation
+- root compatibility wrappers
+- collaboration docs
+- roadmap and glossary
+
