@@ -20,8 +20,10 @@ auctionmaster/
   env.py
   features.py
   ingest.py
+  quality.py
   recommend.py
   train.py
+  validation.py
   ui/
     app.py
 scripts/
@@ -42,8 +44,16 @@ docs/
     CLAUDE_HANDOFF.md
     CODEX_HANDOFF.md
 tests/
+  test_api_client_smoke.py
+  test_cli_commands_smoke.py
   test_foundation_smoke.py
   test_ingest_db_smoke.py
+  test_quality_report_smoke.py
+  test_run_metadata_smoke.py
+  test_scripts_smoke.py
+  test_train_cli_smoke.py
+  test_ui_reports_smoke.py
+  test_validation_report_smoke.py
 main.py
 app.py
 sample_notice.json
@@ -83,12 +93,13 @@ CLI:
 
 ```bash
 python main.py doctor
+python main.py quality-report
+python main.py validation-report
 python main.py stats
 python main.py build --start 20250101 --end 20250131 --enrich
 python main.py train --filter-region Gyeonggi
 python main.py recommend --notice-json sample_notice.json
-python -m unittest tests.test_foundation_smoke -v
-python -m unittest tests.test_ingest_db_smoke -v
+python -m unittest tests.test_foundation_smoke tests.test_ingest_db_smoke tests.test_api_client_smoke tests.test_train_cli_smoke tests.test_cli_commands_smoke tests.test_scripts_smoke tests.test_quality_report_smoke tests.test_run_metadata_smoke tests.test_validation_report_smoke tests.test_ui_reports_smoke -v
 ```
 
 Streamlit:
@@ -96,6 +107,14 @@ Streamlit:
 ```bash
 streamlit run app.py
 ```
+
+The Streamlit operator app now includes:
+
+- `Overview` for workspace and data snapshot checks
+- `Recommend` for single-notice bid generation
+- `Bid Log` for manual decision tracking
+- `Reports` for quality and validation snapshots
+- `Docs` for repository memory files
 
 Operational scripts:
 

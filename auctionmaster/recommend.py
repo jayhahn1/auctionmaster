@@ -262,9 +262,16 @@ def backtest_single(
     lower_rate: float = DEFAULT_LOWER_RATE,
     tick: int = DEFAULT_TICK_UNIT,
     model_path: str = MODEL_PATH,
+    n_mc_samples: int = MONTE_CARLO_SAMPLES,
 ) -> dict:
     """Run a single retrospective validation against a known estimated price."""
-    result = recommend_bid(notice, lower_rate=lower_rate, tick=tick, model_path=model_path)
+    result = recommend_bid(
+        notice,
+        lower_rate=lower_rate,
+        tick=tick,
+        model_path=model_path,
+        n_mc_samples=n_mc_samples,
+    )
 
     actual_lower = lower_rate * actual_est_price
     bid = result["bid_recommended"]
