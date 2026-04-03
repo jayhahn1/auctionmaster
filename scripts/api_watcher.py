@@ -1,18 +1,14 @@
-"""
-api_watcher.py
-==============
-API 蹂듦뎄 媛먯? ???먮룞?쇰줈 build 瑜??쒖옉?섎뒗 ?뚯쿂 ?ㅽ겕由쏀듃.
+"""Wait for the reserve-price API to recover, then launch a full build.
 
-?숈옉:
-  1. ?쒓뎅?쒓컙(KST) ?ㅼ쟾 03:00 源뚯? ?湲?
-  2. ?댄썑 1?쒓컙 媛꾧꺽?쇰줈 ?덈퉬媛寃⑹긽??API ?곹깭 ?뺤씤
-  3. ?뺤긽 ?묐떟 (totalCount > 0) ???뚯븘?ㅻ㈃ 利됱떆 build ?쒖옉
-  4. build ?꾨즺(?먮뒗 ?ㅽ뙣) ???뚯쿂 醫낅즺
+Operational flow:
 
-?ㅽ뻾:
-  python3 api_watcher.py          # ?ш렇?쇱슫??
-  python3 api_watcher.py &        # 諛깃렇?쇱슫??(nohup 沅뚯옣)
+1. wait until 03:00 KST
+2. poll the reserve-price detail endpoint every hour
+3. once the API responds with data, run `main.py build`
+4. exit after the build succeeds or fails
 """
+
+from __future__ import annotations
 
 import logging
 import subprocess
@@ -21,32 +17,36 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
-
 import requests
 
-# ??? ?ㅼ젙 ?????????????????????????????????????????????????????????????????????
-KST             = timezone(timedelta(hours=9))
-START_HOUR_KST  = 3          # ?ㅼ쟾 03:00 遺??泥??쒕룄
-CHECK_INTERVAL  = 3600       # 1?쒓컙 媛꾧꺽 (珥?
-API_TIMEOUT     = 15         # ?ъ뒪泥댄겕 HTTP ??꾩븘??(珥?
 
-# ?ъ뒪泥댄겕: 2023-01-01~07 ?덈퉬媛寃⑹긽??1嫄대쭔 ?붿껌
-HEALTH_BGN_DT   = "202301010000"
-HEALTH_END_DT   = "202301072359"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-# 鍮뚮뱶 紐낅졊
+KST = timezone(timedelta(hours=9))
+START_HOUR_KST = 3
+CHECK_INTERVAL = 3600
+API_TIMEOUT = 15
+
+HEALTH_BGN_DT = "202301010000"
+HEALTH_END_DT = "202301072359"
+
 BUILD_CMD = [
-    sys.executable, str(REPO_ROOT / "main.py"), "build",
-    "--start",         "20230101",
-    "--end",           "20251231",
+    sys.executable,
+    str(REPO_ROOT / "main.py"),
+    "build",
+    "--start",
+    "20230101",
+    "--end",
+    "20251231",
     "--enrich",
-    "--filter-region", "寃쎄린",
+    "--filter-region",
+    "\uacbd\uae30",
 ]
-BUILD_LOG = str(REPO_ROOT / "build_gyeonggi.log")
+BUILD_LOG = REPO_ROOT / "build_gyeonggi.log"
 
-# ??? 濡쒓퉭 ?ㅼ젙 ????????????????????????????????????????????????????????????????
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -56,70 +56,63 @@ logging.basicConfig(
         logging.FileHandler(str(REPO_ROOT / "api_watcher.log"), encoding="utf-8"),
     ],
 )
-logger = logging.getLogger("watcher")
+logger = logging.getLogger("api_watcher")
 
-
-# ??? ?ъ뒪泥댄겕 ?????????????????????????????????????????????????????????????????
 
 def _check_api_alive() -> bool:
-    """
-    ?덈퉬媛寃⑹긽??API 媛 ?댁븘?덈뒗吏 ?뺤씤?⑸땲??
-    inqryDiv=2 (怨듦퀬踰덊샇蹂? 諛⑹떇?쇰줈 ?뚯뒪?명빀?덈떎.
-    ?뚮젮吏??곗씠?곌? ?덈뒗 ?좎쭨踰붿쐞(inqryDiv=1)濡?totalCount > 0 ?대㈃ OK.
-    """
+    """Return True when the reserve-price detail API responds with data."""
     try:
-        # config 瑜??꾪룷?명빐 API ??URL ?ъ궗??
         from auctionmaster.config import BID_RESULT_BASE_URL, OP_PREPAR_CNSTWK, require_api_key
 
-        url    = f"{BID_RESULT_BASE_URL}/{OP_PREPAR_CNSTWK}"
+        url = f"{BID_RESULT_BASE_URL}/{OP_PREPAR_CNSTWK}"
         params = {
-            "ServiceKey":  require_api_key(),
-            "type":        "json",
-            "inqryDiv":    "1",        # ?좎쭨踰붿쐞 議고쉶 ??踰붿슜 ?ъ뒪泥댄겕
-            "inqryBgnDt":  HEALTH_BGN_DT,
-            "inqryEndDt":  HEALTH_END_DT,
-            "numOfRows":   "1",
-            "pageNo":      "1",
+            "ServiceKey": require_api_key(),
+            "type": "json",
+            "inqryDiv": "1",
+            "inqryBgnDt": HEALTH_BGN_DT,
+            "inqryEndDt": HEALTH_END_DT,
+            "numOfRows": "1",
+            "pageNo": "1",
         }
-        resp = requests.get(url, params=params, timeout=API_TIMEOUT)
-        resp.raise_for_status()
-        data  = resp.json()
-        inner = data.get("response", data)
-        body  = inner.get("body", {}) if isinstance(inner, dict) else {}
-        total = int(body.get("totalCount", 0) or 0)
-        logger.info("?ъ뒪泥댄겕 ?묐떟: totalCount=%d", total)
-        return total > 0
+        response = requests.get(url, params=params, timeout=API_TIMEOUT)
+        response.raise_for_status()
 
+        payload = response.json()
+        inner = payload.get("response", payload)
+        body = inner.get("body", {}) if isinstance(inner, dict) else {}
+        total = int(body.get("totalCount", 0) or 0)
+        logger.info("Reserve-price API health totalCount=%d", total)
+        return total > 0
     except Exception as exc:
-        logger.warning("?ъ뒪泥댄겕 ?ㅽ뙣: %s", exc)
+        logger.warning("Reserve-price API health check failed: %s", exc)
         return False
 
 
-# ??? ?湲??ы띁 ????????????????????????????????????????????????????????????????
-
-def _wait_until_start_hour():
-    """?꾩옱 KST 媛 START_HOUR_KST ?댁쟾?대㈃ 洹??쒓컖源뚯? ?湲고빀?덈떎."""
-    now    = datetime.now(KST)
+def _wait_until_start_hour() -> None:
+    """Sleep until the configured 03:00 KST start time."""
+    now = datetime.now(KST)
     target = now.replace(hour=START_HOUR_KST, minute=0, second=0, microsecond=0)
     if now >= target:
-        return   # ?대? 03:00 ?댄썑 ??利됱떆 ?쒖옉
-    secs = (target - now).total_seconds()
+        return
+
+    seconds = (target - now).total_seconds()
     logger.info(
         "Current time %s KST; waiting until %02d:00 KST (%.0f min / %.1f h)",
-        now.strftime("%H:%M:%S"), START_HOUR_KST, secs / 60, secs / 3600,
+        now.strftime("%H:%M:%S"),
+        START_HOUR_KST,
+        seconds / 60,
+        seconds / 3600,
     )
-    time.sleep(secs)
+    time.sleep(seconds)
 
-
-# ??? 鍮뚮뱶 ?ㅽ뻾 ????????????????????????????????????????????????????????????????
 
 def _run_build() -> int:
-    """鍮뚮뱶瑜??ㅽ뻾?섍퀬 醫낅즺 肄붾뱶瑜?諛섑솚?⑸땲??"""
-    logger.info("鍮뚮뱶 ?쒖옉: %s", " ".join(BUILD_CMD))
-    logger.info("濡쒓렇 ?뚯씪: %s", BUILD_LOG)
+    """Run the build command and mirror output into a log file."""
+    logger.info("Running build: %s", " ".join(BUILD_CMD))
+    logger.info("Build log: %s", BUILD_LOG)
 
-    with open(BUILD_LOG, "w", encoding="utf-8") as lf:
-        proc = subprocess.Popen(
+    with BUILD_LOG.open("w", encoding="utf-8") as log_file:
+        process = subprocess.Popen(
             BUILD_CMD,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -127,53 +120,47 @@ def _run_build() -> int:
             encoding="utf-8",
             cwd=str(REPO_ROOT),
         )
-        for line in proc.stdout:
+        assert process.stdout is not None
+        for line in process.stdout:
             sys.stdout.write(line)
             sys.stdout.flush()
-            lf.write(line)
-            lf.flush()
-        proc.wait()
+            log_file.write(line)
+            log_file.flush()
+        process.wait()
 
-    return proc.returncode
+    return process.returncode
 
 
-# ??? 硫붿씤 猷⑦봽 ????????????????????????????????????????????????????????????????
-
-def main():
+def main() -> None:
     logger.info("=" * 60)
-    logger.info("API ?뚯쿂 ?쒖옉")
-    logger.info("?뺤씤 ??? getOpengResultListInfoCnstwkPreparPcDetail")
-    logger.info("泥??쒕룄:   KST ?ㅼ쟾 %02d:00  /  ?댄썑 留?1?쒓컙", START_HOUR_KST)
+    logger.info("Reserve-price API watcher started")
+    logger.info("Health target: getOpengResultListInfoCnstwkPreparPcDetail")
+    logger.info("Schedule: start at %02d:00 KST and poll every hour", START_HOUR_KST)
     logger.info("=" * 60)
 
-    # ?ㅼ쟾 3?쒓퉴吏 ?湲?
     _wait_until_start_hour()
 
     attempt = 0
     while True:
         attempt += 1
         now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
-        logger.info("??????????????????????????????????????????????????????")
-        logger.info("[?쒕룄 %d]  %s", attempt, now_str)
+        logger.info("-" * 60)
+        logger.info("[Attempt %d] %s", attempt, now_str)
         logger.info("Checking API health")
 
         if _check_api_alive():
-            logger.info("?? API ?뺤긽 ?뺤씤! 鍮뚮뱶瑜?利됱떆 ?쒖옉?⑸땲??")
-            rc = _run_build()
-            if rc == 0:
-                logger.info("?? 鍮뚮뱶 ?뺤긽 ?꾨즺 (returncode=0). ?뚯쿂 醫낅즺.")
+            logger.info("API is healthy; starting build immediately.")
+            return_code = _run_build()
+            if return_code == 0:
+                logger.info("Build completed successfully. Watcher exiting.")
             else:
-                logger.error("?? 鍮뚮뱶 鍮꾩젙??醫낅즺 (returncode=%d). ?뚯쿂 醫낅즺.", rc)
+                logger.error("Build failed (returncode=%d). Watcher exiting.", return_code)
             break
 
-        else:
-            next_kst = (datetime.now(KST) + timedelta(seconds=CHECK_INTERVAL)
-                       ).strftime("%H:%M KST")
-            logger.info("?? API ?꾩쭅 ?먭? 以?  ?ㅼ쓬 ?쒕룄: %s  (1?쒓컙 ??", next_kst)
-            time.sleep(CHECK_INTERVAL)
+        next_check = (datetime.now(KST) + timedelta(seconds=CHECK_INTERVAL)).strftime("%H:%M KST")
+        logger.info("API is still unavailable. Next check: %s", next_check)
+        time.sleep(CHECK_INTERVAL)
 
 
 if __name__ == "__main__":
     main()
-
-

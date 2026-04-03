@@ -83,6 +83,30 @@ Run the model and recommendation rules for a single notice payload.
 
 CLI environment check that reports whether the API key, DB file, model file, and core dependencies are available.
 
+### Quality Report
+
+CLI and module-level summary of database completeness, training readiness, and anomaly counts.
+
+### Validation Report
+
+Retrospective calibration and backtest summary built from the current model bundle and historical rows.
+
+### Build Run Metadata
+
+Persisted summary of one collection run, including date range, row counts, outcome status, and post-run DB totals.
+
+### Train Run Metadata
+
+Persisted summary of one training run, including filters, row counts, holdout metrics, safety margin, and outcome status.
+
+### Calibration Coverage
+
+The share of historical rows whose true `P_ratio` falls below a predicted quantile or within a predicted interval.
+
+### Backtest
+
+Replay-style evaluation that compares the recommended bid against historical lower-limit and estimated-price outcomes.
+
 ### My Bids
 
 The operator-managed table that stores manually tracked bid decisions and outcomes.

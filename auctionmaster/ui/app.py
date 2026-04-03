@@ -16,7 +16,9 @@ from auctionmaster.config import (
     MODEL_PATH,
 )
 from auctionmaster.db import db_session, get_db_stats, get_my_bids, init_db, init_my_bids, upsert_my_bid
+from auctionmaster.quality import build_quality_report
 from auctionmaster.recommend import recommend_bid, reload_model
+from auctionmaster.validation import build_validation_report
 
 
 APP_ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +29,7 @@ DOC_FILES = [
     DOCS_DIR / "REPO_GUIDE.md",
     DOCS_DIR / "GLOSSARY.md",
     DOCS_DIR / "ROADMAP.md",
+    DOCS_DIR / "STATUS.md",
     DOCS_DIR / "handoffs" / "CODEX_HANDOFF.md",
     DOCS_DIR / "handoffs" / "CLAUDE_HANDOFF.md",
 ]
@@ -117,6 +120,40 @@ def load_bid_log() -> pd.DataFrame:
     columns = [column for column in preferred_order if column in frame.columns]
     remainder = [column for column in frame.columns if column not in columns]
     return frame[columns + remainder]
+
+
+def load_quality_report(
+    db_path: str = DB_PATH,
+    min_training_rows: int = 30,
+) -> dict[str, Any] | None:
+    path = Path(db_path)
+    if not path.exists():
+        return None
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        return build_quality_report(conn, min_training_rows=min_training_rows)
+
+
+def load_validation_report(
+    db_path: str = DB_PATH,
+    model_path: str = MODEL_PATH,
+    max_rows: int = 50,
+    n_mc_samples: int = 250,
+) -> dict[str, Any] | None:
+    db_file = Path(db_path)
+    model_file = Path(model_path)
+    if not db_file.exists() or not model_file.exists():
+        return None
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        return build_validation_report(
+            conn,
+            model_path=model_path,
+            max_rows=max_rows,
+            n_mc_samples=n_mc_samples,
+        )
 
 
 def default_notice() -> dict[str, Any]:
@@ -360,6 +397,172 @@ def render_bid_log() -> None:
     st.dataframe(bids, width="stretch", hide_index=True)
 
 
+def render_reports() -> None:
+    st.subheader("Operational Reports")
+    st.caption("Review data readiness and retrospective validation before collecting, training, or bidding.")
+
+    quality_col, validation_col = st.columns(2)
+
+    with quality_col:
+        st.markdown("### Data Quality")
+        min_training_rows = int(
+            st.number_input(
+                "Minimum training-ready rows",
+                min_value=1,
+                value=30,
+                step=1,
+                key="quality_min_training_rows",
+            )
+        )
+
+        try:
+            quality_report = load_quality_report(min_training_rows=min_training_rows)
+        except Exception as exc:
+            st.error(f"Failed to load quality report: {exc}")
+            quality_report = None
+
+        if quality_report is None:
+            st.info("A database file is required before a quality report can be generated.")
+        else:
+            totals = quality_report.get("totals", {})
+            training = quality_report.get("training", {})
+            warnings = quality_report.get("warnings", [])
+            recent_runs = quality_report.get("recent_runs", {})
+            latest_build = recent_runs.get("build") or {}
+            latest_train = recent_runs.get("train") or {}
+
+            top_metrics = st.columns(4)
+            top_metrics[0].metric("Tenders", f"{totals.get('tenders', 0):,}")
+            top_metrics[1].metric("Training-ready", f"{training.get('ready_rows', 0):,}")
+            top_metrics[2].metric("Warnings", f"{len(warnings):,}")
+            top_metrics[3].metric("Reserve rows", f"{totals.get('reserve_prices', 0):,}")
+
+            run_metrics = st.columns(2)
+            run_metrics[0].metric("Latest build", latest_build.get("status", "none"))
+            run_metrics[1].metric("Latest train", latest_train.get("status", "none"))
+
+            coverage_rows = []
+            for key, entry in quality_report.get("coverage", {}).items():
+                coverage_rows.append(
+                    {
+                        "field": key,
+                        "count": entry.get("count", 0),
+                        "pct": round(entry.get("pct", 0.0), 2),
+                    }
+                )
+            if coverage_rows:
+                st.markdown("#### Coverage")
+                st.dataframe(pd.DataFrame(coverage_rows), width="stretch", hide_index=True)
+
+            anomaly_rows = [
+                {"anomaly": key, "count": value}
+                for key, value in quality_report.get("anomalies", {}).items()
+            ]
+            if anomaly_rows:
+                st.markdown("#### Anomalies")
+                st.dataframe(pd.DataFrame(anomaly_rows), width="stretch", hide_index=True)
+
+            with st.expander("Quality warnings", expanded=bool(warnings)):
+                if warnings:
+                    for warning in warnings:
+                        st.write(f"- {warning}")
+                else:
+                    st.write("No immediate quality warnings.")
+
+    with validation_col:
+        st.markdown("### Validation Snapshot")
+        with st.form("validation_report_form", clear_on_submit=False):
+            max_rows = int(
+                st.number_input(
+                    "Validation rows",
+                    min_value=5,
+                    max_value=500,
+                    value=50,
+                    step=5,
+                    key="validation_max_rows",
+                )
+            )
+            mc_samples = int(
+                st.number_input(
+                    "Monte Carlo samples",
+                    min_value=50,
+                    max_value=5000,
+                    value=250,
+                    step=50,
+                    key="validation_mc_samples",
+                )
+            )
+            submitted = st.form_submit_button("Generate validation snapshot", width="stretch")
+
+        if submitted:
+            try:
+                with st.spinner("Building validation snapshot..."):
+                    st.session_state["validation_report"] = load_validation_report(
+                        max_rows=max_rows,
+                        n_mc_samples=mc_samples,
+                    )
+                    st.session_state["validation_report_params"] = {
+                        "max_rows": max_rows,
+                        "n_mc_samples": mc_samples,
+                    }
+            except Exception as exc:
+                st.error(f"Failed to build validation report: {exc}")
+                st.session_state["validation_report"] = None
+
+        validation_report = st.session_state.get("validation_report")
+        params = st.session_state.get("validation_report_params", {})
+
+        if validation_report is None:
+            if not Path(DB_PATH).exists():
+                st.info("A database file is required before validation can run.")
+            elif not Path(MODEL_PATH).exists():
+                st.info("A trained model bundle is required before validation can run.")
+            else:
+                st.info("Generate a validation snapshot to review calibration and backtest metrics.")
+            return
+
+        scope = validation_report.get("scope", {})
+        calibration = validation_report.get("calibration", {})
+        backtest = validation_report.get("backtest", {})
+        warnings = validation_report.get("warnings", [])
+
+        st.caption(
+            "Using "
+            f"{scope.get('evaluated_rows', 0):,} rows"
+            f" with {params.get('n_mc_samples', 0):,} Monte Carlo samples."
+        )
+
+        summary = st.columns(4)
+        summary[0].metric("Q50 coverage", fmt_percent(calibration.get("q50_coverage")))
+        summary[1].metric("20-80 cover", fmt_percent(calibration.get("interval_20_80_coverage")))
+        summary[2].metric("Valid rate", fmt_percent(backtest.get("valid_rate")))
+        summary[3].metric("Avg MC valid", fmt_percent(backtest.get("avg_mc_valid_probability")))
+
+        errors = validation_report.get("errors", {})
+        error_cols = st.columns(3)
+        error_cols[0].metric("P_ratio MAE", f"{errors.get('p_ratio_mae', 0.0):.6f}")
+        error_cols[1].metric("Est-price MAE", fmt_currency(errors.get("est_price_mae")))
+        error_cols[2].metric(
+            "Abs err pct MAE",
+            f"{backtest.get('est_price_abs_error_pct_mae', 0.0):.2f}%",
+        )
+
+        period_rows = validation_report.get("periods", [])
+        if period_rows:
+            st.markdown("#### Period Summary")
+            st.dataframe(pd.DataFrame(period_rows), width="stretch", hide_index=True)
+
+        with st.expander("Validation warnings", expanded=bool(warnings)):
+            if warnings:
+                for warning in warnings:
+                    st.write(f"- {warning}")
+            else:
+                st.write("No immediate validation warnings.")
+
+        with st.expander("Raw validation payload"):
+            st.json(validation_report)
+
+
 def render_docs() -> None:
     st.subheader("Repository Docs")
     rows = []
@@ -384,8 +587,8 @@ def main() -> None:
     render_header()
     render_sidebar()
 
-    overview_tab, recommend_tab, bids_tab, docs_tab = st.tabs(
-        ["Overview", "Recommend", "Bid Log", "Docs"]
+    overview_tab, recommend_tab, bids_tab, reports_tab, docs_tab = st.tabs(
+        ["Overview", "Recommend", "Bid Log", "Reports", "Docs"]
     )
 
     with overview_tab:
@@ -396,6 +599,9 @@ def main() -> None:
 
     with bids_tab:
         render_bid_log()
+
+    with reports_tab:
+        render_reports()
 
     with docs_tab:
         render_docs()

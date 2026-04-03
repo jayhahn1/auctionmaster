@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from contextlib import contextmanager
@@ -95,6 +96,90 @@ CREATE INDEX IF NOT EXISTS idx_mybids_open
 """
 
 
+RUN_METADATA_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS build_runs (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at                  TEXT    NOT NULL,
+    completed_at                TEXT,
+    status                      TEXT    NOT NULL,
+    db_path                     TEXT,
+    start_date                  TEXT,
+    end_date                    TEXT,
+    chunk_days                  INTEGER,
+    enrich_notices              INTEGER DEFAULT 0,
+    filter_regions_json         TEXT,
+    total_days                  INTEGER,
+    opening_rows                INTEGER DEFAULT 0,
+    reserve_price_rows          INTEGER DEFAULT 0,
+    award_rows                  INTEGER DEFAULT 0,
+    notice_rows                 INTEGER DEFAULT 0,
+    filtered_out_rows           INTEGER DEFAULT 0,
+    total_tenders_after         INTEGER,
+    tenders_with_est_price_after INTEGER,
+    tenders_with_win_bid_after  INTEGER,
+    total_reserve_prices_after  INTEGER,
+    open_dt_min_after           TEXT,
+    open_dt_max_after           TEXT,
+    error_message               TEXT,
+    created_at                  TEXT    DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_build_runs_started
+    ON build_runs(started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_build_runs_status
+    ON build_runs(status);
+
+CREATE TABLE IF NOT EXISTS train_runs (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at                  TEXT    NOT NULL,
+    completed_at                TEXT,
+    status                      TEXT    NOT NULL,
+    db_path                     TEXT,
+    model_path                  TEXT,
+    test_ratio                  REAL,
+    filter_regions_json         TEXT,
+    filter_work_types_json      TEXT,
+    date_start                  TEXT,
+    date_end                    TEXT,
+    raw_training_rows           INTEGER DEFAULT 0,
+    prepared_rows               INTEGER DEFAULT 0,
+    n_train                     INTEGER DEFAULT 0,
+    n_test                      INTEGER DEFAULT 0,
+    test_mae                    REAL,
+    test_rmse                   REAL,
+    sim_valid_rate              REAL,
+    sim_inv_below               REAL,
+    sim_inv_above               REAL,
+    safety_margin               REAL,
+    quantiles_json              TEXT,
+    error_message               TEXT,
+    created_at                  TEXT    DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_train_runs_started
+    ON train_runs(started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_train_runs_status
+    ON train_runs(status);
+"""
+
+
+def _json_dumps(value: Any) -> str:
+    """Serialize a JSON-friendly value for SQLite storage."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _json_loads(value: Optional[str]) -> Any:
+    """Deserialize a JSON string when present."""
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
     """Create a SQLite connection with the repository defaults enabled."""
     conn = sqlite3.connect(db_path, timeout=30)
@@ -124,6 +209,7 @@ def init_db(db_path: str = DB_PATH) -> None:
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.executescript(MY_BIDS_SCHEMA_SQL)
+        conn.executescript(RUN_METADATA_SCHEMA_SQL)
     logger.info("DB initialized: %s", db_path)
 
 
@@ -132,6 +218,188 @@ def init_my_bids(db_path: str = DB_PATH) -> None:
     with db_session(db_path) as conn:
         conn.executescript(MY_BIDS_SCHEMA_SQL)
     logger.info("my_bids initialized: %s", db_path)
+
+
+def create_build_run(conn: sqlite3.Connection, record: dict) -> int:
+    """Insert a build-run metadata row and return its primary key."""
+    sql = """
+    INSERT INTO build_runs (
+        started_at, completed_at, status, db_path, start_date, end_date,
+        chunk_days, enrich_notices, filter_regions_json, total_days,
+        opening_rows, reserve_price_rows, award_rows, notice_rows,
+        filtered_out_rows, total_tenders_after, tenders_with_est_price_after,
+        tenders_with_win_bid_after, total_reserve_prices_after,
+        open_dt_min_after, open_dt_max_after, error_message
+    ) VALUES (
+        :started_at, :completed_at, :status, :db_path, :start_date, :end_date,
+        :chunk_days, :enrich_notices, :filter_regions_json, :total_days,
+        :opening_rows, :reserve_price_rows, :award_rows, :notice_rows,
+        :filtered_out_rows, :total_tenders_after, :tenders_with_est_price_after,
+        :tenders_with_win_bid_after, :total_reserve_prices_after,
+        :open_dt_min_after, :open_dt_max_after, :error_message
+    )
+    """
+    defaults = {
+        "started_at": None,
+        "completed_at": None,
+        "status": "running",
+        "db_path": None,
+        "start_date": None,
+        "end_date": None,
+        "chunk_days": None,
+        "enrich_notices": 0,
+        "filter_regions_json": _json_dumps([]),
+        "total_days": None,
+        "opening_rows": 0,
+        "reserve_price_rows": 0,
+        "award_rows": 0,
+        "notice_rows": 0,
+        "filtered_out_rows": 0,
+        "total_tenders_after": None,
+        "tenders_with_est_price_after": None,
+        "tenders_with_win_bid_after": None,
+        "total_reserve_prices_after": None,
+        "open_dt_min_after": None,
+        "open_dt_max_after": None,
+        "error_message": None,
+    }
+    payload = defaults | record
+    if "filter_regions_json" not in record and "filter_regions" in record:
+        payload["filter_regions_json"] = _json_dumps(record.get("filter_regions") or [])
+    cursor = conn.execute(sql, payload)
+    return int(cursor.lastrowid)
+
+
+def update_build_run(conn: sqlite3.Connection, run_id: int, record: dict) -> None:
+    """Update a build-run metadata row."""
+    allowed_fields = {
+        "completed_at",
+        "status",
+        "opening_rows",
+        "reserve_price_rows",
+        "award_rows",
+        "notice_rows",
+        "filtered_out_rows",
+        "total_tenders_after",
+        "tenders_with_est_price_after",
+        "tenders_with_win_bid_after",
+        "total_reserve_prices_after",
+        "open_dt_min_after",
+        "open_dt_max_after",
+        "error_message",
+    }
+    updates = {key: value for key, value in record.items() if key in allowed_fields}
+    if not updates:
+        return
+    assignments = ", ".join(f"{key} = :{key}" for key in updates)
+    params = updates | {"run_id": run_id}
+    conn.execute(f"UPDATE build_runs SET {assignments} WHERE id = :run_id", params)
+
+
+def create_train_run(conn: sqlite3.Connection, record: dict) -> int:
+    """Insert a train-run metadata row and return its primary key."""
+    sql = """
+    INSERT INTO train_runs (
+        started_at, completed_at, status, db_path, model_path, test_ratio,
+        filter_regions_json, filter_work_types_json, date_start, date_end,
+        raw_training_rows, prepared_rows, n_train, n_test,
+        test_mae, test_rmse, sim_valid_rate, sim_inv_below, sim_inv_above,
+        safety_margin, quantiles_json, error_message
+    ) VALUES (
+        :started_at, :completed_at, :status, :db_path, :model_path, :test_ratio,
+        :filter_regions_json, :filter_work_types_json, :date_start, :date_end,
+        :raw_training_rows, :prepared_rows, :n_train, :n_test,
+        :test_mae, :test_rmse, :sim_valid_rate, :sim_inv_below, :sim_inv_above,
+        :safety_margin, :quantiles_json, :error_message
+    )
+    """
+    defaults = {
+        "started_at": None,
+        "completed_at": None,
+        "status": "running",
+        "db_path": None,
+        "model_path": None,
+        "test_ratio": None,
+        "filter_regions_json": _json_dumps([]),
+        "filter_work_types_json": _json_dumps([]),
+        "date_start": None,
+        "date_end": None,
+        "raw_training_rows": 0,
+        "prepared_rows": 0,
+        "n_train": 0,
+        "n_test": 0,
+        "test_mae": None,
+        "test_rmse": None,
+        "sim_valid_rate": None,
+        "sim_inv_below": None,
+        "sim_inv_above": None,
+        "safety_margin": None,
+        "quantiles_json": _json_dumps([]),
+        "error_message": None,
+    }
+    payload = defaults | record
+    if "filter_regions_json" not in record and "filter_regions" in record:
+        payload["filter_regions_json"] = _json_dumps(record.get("filter_regions") or [])
+    if "filter_work_types_json" not in record and "filter_work_types" in record:
+        payload["filter_work_types_json"] = _json_dumps(record.get("filter_work_types") or [])
+    if "quantiles_json" not in record and "quantiles" in record:
+        payload["quantiles_json"] = _json_dumps(record.get("quantiles") or [])
+    cursor = conn.execute(sql, payload)
+    return int(cursor.lastrowid)
+
+
+def update_train_run(conn: sqlite3.Connection, run_id: int, record: dict) -> None:
+    """Update a train-run metadata row."""
+    allowed_fields = {
+        "completed_at",
+        "status",
+        "raw_training_rows",
+        "prepared_rows",
+        "n_train",
+        "n_test",
+        "test_mae",
+        "test_rmse",
+        "sim_valid_rate",
+        "sim_inv_below",
+        "sim_inv_above",
+        "safety_margin",
+        "quantiles_json",
+        "error_message",
+    }
+    updates = {key: value for key, value in record.items() if key in allowed_fields}
+    if "quantiles" in record and "quantiles_json" not in updates:
+        updates["quantiles_json"] = _json_dumps(record["quantiles"])
+    if not updates:
+        return
+    assignments = ", ".join(f"{key} = :{key}" for key in updates)
+    params = updates | {"run_id": run_id}
+    conn.execute(f"UPDATE train_runs SET {assignments} WHERE id = :run_id", params)
+
+
+def get_latest_build_run(conn: sqlite3.Connection) -> Optional[dict]:
+    """Return the most recent build-run metadata row."""
+    row = conn.execute(
+        "SELECT * FROM build_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    payload = dict(row)
+    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
+    return payload
+
+
+def get_latest_train_run(conn: sqlite3.Connection) -> Optional[dict]:
+    """Return the most recent train-run metadata row."""
+    row = conn.execute(
+        "SELECT * FROM train_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    payload = dict(row)
+    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
+    payload["filter_work_types"] = _json_loads(payload.pop("filter_work_types_json", None)) or []
+    payload["quantiles"] = _json_loads(payload.pop("quantiles_json", None)) or []
+    return payload
 
 
 def upsert_tender(conn: sqlite3.Connection, record: dict) -> None:

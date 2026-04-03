@@ -44,13 +44,15 @@ Use `docs/STATUS.md` for rolling execution updates.
 
 ## Current Priority
 
-The current change set starts Phase 1 by introducing:
+The current change set has moved into Phase 2 by introducing:
 
-- package structure
-- script separation
-- root compatibility wrappers
-- collaboration docs
-- roadmap and glossary
+- a repository-native `quality-report` command
+- database completeness and anomaly reporting
+- persisted build/train run metadata
+- a first `validation-report` command for calibration and backtest review
+- Streamlit report views for quality and validation snapshots
+- smoke coverage for data quality reporting
+- a cleaner baseline for later drift review and run-over-run comparison
 
 ## Tracking Rule
 

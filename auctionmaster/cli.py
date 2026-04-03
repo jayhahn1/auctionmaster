@@ -246,6 +246,311 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_quality_report(args: argparse.Namespace) -> int:
+    from auctionmaster.config import DB_PATH
+    from auctionmaster.db import db_session, init_db
+    from auctionmaster.quality import build_quality_report
+
+    db_path = args.db or DB_PATH
+    if not Path(db_path).exists():
+        logger.error("DB file not found: %s", db_path)
+        return 1
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        report = build_quality_report(conn, min_training_rows=args.min_training_rows)
+
+    if args.format == "json":
+        rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    else:
+        rendered = _render_quality_report(report, db_path)
+
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8")
+        logger.info("Wrote quality report: %s", output_path)
+    else:
+        print(rendered)
+
+    return 0
+
+
+def _render_quality_report(report: dict, db_path: str) -> str:
+    lines: list[str] = []
+    width = 72
+    lines.append("")
+    lines.append("=" * width)
+    lines.append("  AuctionMaster Data Quality Report")
+    lines.append("=" * width)
+    lines.append(f"  DB file               {db_path}")
+    lines.append(f"  Generated at          {report.get('generated_at', '-')}")
+    lines.append("-" * width)
+
+    totals = report.get("totals", {})
+    lines.append("  [Totals]")
+    lines.append(f"  Tenders               {totals.get('tenders', 0):>12,}")
+    lines.append(f"  Reserve rows          {totals.get('reserve_prices', 0):>12,}")
+    lines.append(f"  My bids               {totals.get('my_bids', 0):>12,}")
+    lines.append(f"  Build runs            {totals.get('build_runs', 0):>12,}")
+    lines.append(f"  Train runs            {totals.get('train_runs', 0):>12,}")
+
+    training = report.get("training", {})
+    reserve_prices = report.get("reserve_prices", {})
+    lines.append("-" * width)
+    lines.append("  [Readiness]")
+    lines.append(
+        f"  Training-ready        {training.get('ready_rows', 0):>12,}  ({training.get('ready_pct', 0.0):>6.2f}%)"
+    )
+    lines.append(
+        f"  Reserve covered       {reserve_prices.get('covered_tenders', 0):>12,}  ({reserve_prices.get('covered_pct', 0.0):>6.2f}%)"
+    )
+
+    coverage = report.get("coverage", {})
+    lines.append("-" * width)
+    lines.append("  [Coverage]")
+    for key in (
+        "notice_name",
+        "org_name",
+        "region",
+        "work_type",
+        "base_amount",
+        "open_datetime",
+        "est_price",
+        "win_bid",
+        "bidders_count",
+        "lower_rate",
+    ):
+        entry = coverage.get(key, {})
+        label = key.replace("_", " ").title()
+        lines.append(f"  {label:<20} {entry.get('count', 0):>10,}  ({entry.get('pct', 0.0):>6.2f}%)")
+
+    anomalies = report.get("anomalies", {})
+    lines.append("-" * width)
+    lines.append("  [Anomalies]")
+    for key in (
+        "p_ratio_out_of_range",
+        "lower_rate_out_of_range",
+        "negative_or_zero_base_amount",
+        "negative_or_zero_est_price",
+        "negative_or_zero_win_bid",
+        "future_open_datetime",
+    ):
+        label = key.replace("_", " ").title()
+        lines.append(f"  {label:<28} {anomalies.get(key, 0):>10,}")
+
+    freshness = report.get("freshness", {})
+    lines.append("-" * width)
+    lines.append("  [Freshness]")
+    lines.append(f"  Open datetime range   {freshness.get('open_datetime_min')} ~ {freshness.get('open_datetime_max')}")
+    lines.append(f"  Latest tender update  {freshness.get('latest_tender_update')}")
+
+    shape = report.get("shape", {})
+    lines.append("-" * width)
+    lines.append("  [Shape]")
+    lines.append(f"  Notice multi-orders   {shape.get('notices_with_multiple_orders', 0):>12,}")
+    top_regions = shape.get("top_regions", [])
+    if top_regions:
+        top_regions_text = ", ".join(f"{row['label']}:{row['count']}" for row in top_regions)
+        lines.append(f"  Top regions           {top_regions_text}")
+    top_work_types = shape.get("top_work_types", [])
+    if top_work_types:
+        top_work_text = ", ".join(f"{row['label']}:{row['count']}" for row in top_work_types)
+        lines.append(f"  Top work types        {top_work_text}")
+
+    recent_runs = report.get("recent_runs", {})
+    latest_build = recent_runs.get("build")
+    latest_train = recent_runs.get("train")
+    lines.append("-" * width)
+    lines.append("  [Recent Runs]")
+    if latest_build:
+        build_range = f"{latest_build.get('start_date')} -> {latest_build.get('end_date')}"
+        lines.append(
+            f"  Build                 #{latest_build.get('id')} {latest_build.get('status')} {build_range}"
+        )
+        lines.append(
+            f"  Build rows            open={latest_build.get('opening_rows', 0)} "
+            f"reserve={latest_build.get('reserve_price_rows', 0)} "
+            f"award={latest_build.get('award_rows', 0)} "
+            f"notice={latest_build.get('notice_rows', 0)}"
+        )
+    else:
+        lines.append("  Build                 (none)")
+    if latest_train:
+        lines.append(
+            f"  Train                 #{latest_train.get('id')} {latest_train.get('status')} "
+            f"rows={latest_train.get('raw_training_rows', 0)}->{latest_train.get('prepared_rows', 0)}"
+        )
+        mae = latest_train.get("test_mae")
+        rmse = latest_train.get("test_rmse")
+        if mae is not None or rmse is not None:
+            lines.append(
+                f"  Train metrics         MAE={mae if mae is not None else '-'} "
+                f"RMSE={rmse if rmse is not None else '-'}"
+            )
+    else:
+        lines.append("  Train                 (none)")
+
+    warnings = report.get("warnings", [])
+    lines.append("-" * width)
+    lines.append("  [Warnings]")
+    if warnings:
+        for warning in warnings:
+            lines.append(f"  - {warning}")
+    else:
+        lines.append("  - No immediate quality warnings.")
+
+    lines.append("=" * width)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cmd_validation_report(args: argparse.Namespace) -> int:
+    from auctionmaster.config import DB_PATH, MODEL_PATH
+    from auctionmaster.db import db_session, init_db
+    from auctionmaster.validation import build_validation_report
+
+    db_path = args.db or DB_PATH
+    model_path = args.model or MODEL_PATH
+    if not Path(db_path).exists():
+        logger.error("DB file not found: %s", db_path)
+        return 1
+    if not Path(model_path).exists():
+        logger.error("Model bundle not found: %s", model_path)
+        return 1
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        report = build_validation_report(
+            conn,
+            model_path=model_path,
+            filter_regions=getattr(args, "filter_region", None) or [],
+            filter_work_types=getattr(args, "filter_work_type", None) or [],
+            date_start=args.date_start,
+            date_end=args.date_end,
+            max_rows=args.max_rows,
+            tick=args.tick,
+            n_mc_samples=args.mc_samples,
+        )
+
+    if args.format == "json":
+        rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    else:
+        rendered = _render_validation_report(report, db_path, model_path)
+
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8")
+        logger.info("Wrote validation report: %s", output_path)
+    else:
+        print(rendered)
+
+    return 0
+
+
+def _render_validation_report(report: dict, db_path: str, model_path: str) -> str:
+    lines: list[str] = []
+    width = 72
+    lines.append("")
+    lines.append("=" * width)
+    lines.append("  AuctionMaster Validation Report")
+    lines.append("=" * width)
+    lines.append(f"  DB file               {db_path}")
+    lines.append(f"  Model file            {model_path}")
+    lines.append(f"  Generated at          {report.get('generated_at', '-')}")
+
+    model = report.get("model", {})
+    scope = report.get("scope", {})
+    lines.append("-" * width)
+    lines.append("  [Model]")
+    lines.append(f"  Train date            {model.get('train_date')}")
+    lines.append(f"  Quantiles             {model.get('quantiles')}")
+    lines.append(f"  Scope source          {scope.get('filter_source')}")
+    lines.append(f"  Region filters        {scope.get('filter_regions') or 'ALL'}")
+    lines.append(f"  Work-type filters     {scope.get('filter_work_types') or 'ALL'}")
+    lines.append(f"  Date range            {scope.get('date_start') or '-'} ~ {scope.get('date_end') or '-'}")
+
+    lines.append("-" * width)
+    lines.append("  [Rows]")
+    lines.append(f"  Raw rows              {scope.get('raw_rows', 0):>12,}")
+    lines.append(f"  Prepared rows         {scope.get('prepared_rows', 0):>12,}")
+    lines.append(f"  Evaluated rows        {scope.get('evaluated_rows', 0):>12,}")
+    lines.append(f"  Sampled               {str(scope.get('sampled', False)):>12}")
+    lines.append(f"  Max rows              {scope.get('max_rows', 0):>12,}")
+
+    calibration = report.get("calibration", {})
+    lines.append("-" * width)
+    lines.append("  [Calibration]")
+    lines.append(f"  Q20 coverage          {calibration.get('q20_coverage', 0.0) * 100:>10.2f}%")
+    lines.append(f"  Q50 coverage          {calibration.get('q50_coverage', 0.0) * 100:>10.2f}%")
+    lines.append(f"  Q80 coverage          {calibration.get('q80_coverage', 0.0) * 100:>10.2f}%")
+    lines.append(
+        f"  20-80 interval cover  {calibration.get('interval_20_80_coverage', 0.0) * 100:>10.2f}%"
+    )
+
+    errors = report.get("errors", {})
+    lines.append("-" * width)
+    lines.append("  [Errors]")
+    lines.append(f"  P_ratio MAE           {errors.get('p_ratio_mae', 0.0):>12.6f}")
+    lines.append(f"  P_ratio RMSE          {errors.get('p_ratio_rmse', 0.0):>12.6f}")
+    lines.append(f"  Est-price MAE         {errors.get('est_price_mae', 0.0):>12.2f}")
+    lines.append(f"  Est-price RMSE        {errors.get('est_price_rmse', 0.0):>12.2f}")
+
+    backtest = report.get("backtest", {})
+    lines.append("-" * width)
+    lines.append("  [Backtest]")
+    lines.append(f"  Rows                  {backtest.get('rows', 0):>12,}")
+    lines.append(f"  Valid rate            {backtest.get('valid_rate', 0.0) * 100:>10.2f}%")
+    lines.append(f"  Invalid below         {backtest.get('invalid_below_rate', 0.0) * 100:>10.2f}%")
+    lines.append(f"  Invalid above         {backtest.get('invalid_above_rate', 0.0) * 100:>10.2f}%")
+    lines.append(f"  Avg MC valid prob     {backtest.get('avg_mc_valid_probability', 0.0) * 100:>10.2f}%")
+    lines.append(f"  Avg bid-lower diff    {backtest.get('avg_bid_vs_actual_lower_diff', 0.0):>12.2f}")
+    lines.append(
+        f"  Est abs err pct MAE   {backtest.get('est_price_abs_error_pct_mae', 0.0):>10.2f}%"
+    )
+
+    recent_train = report.get("recent_train_run")
+    lines.append("-" * width)
+    lines.append("  [Recent Train Run]")
+    if recent_train:
+        lines.append(
+            f"  Train run             #{recent_train.get('id')} {recent_train.get('status')} "
+            f"{recent_train.get('started_at')} -> {recent_train.get('completed_at')}"
+        )
+        lines.append(
+            f"  Train rows            {recent_train.get('raw_training_rows', 0)} -> "
+            f"{recent_train.get('prepared_rows', 0)}"
+        )
+    else:
+        lines.append("  Train run             (none)")
+
+    periods = report.get("periods", [])
+    lines.append("-" * width)
+    lines.append("  [Periods]")
+    if periods:
+        for period in periods[-6:]:
+            lines.append(
+                f"  {period['period']}  rows={period['rows']:<4} "
+                f"valid={period['valid_rate'] * 100:>6.2f}% "
+                f"below={period['invalid_below_rate'] * 100:>6.2f}% "
+                f"above={period['invalid_above_rate'] * 100:>6.2f}%"
+            )
+    else:
+        lines.append("  (none)")
+
+    warnings = report.get("warnings", [])
+    lines.append("-" * width)
+    lines.append("  [Warnings]")
+    if warnings:
+        for warning in warnings:
+            lines.append(f"  - {warning}")
+    else:
+        lines.append("  - No immediate validation warnings.")
+
+    lines.append("=" * width)
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _package_status(package_name: str) -> str:
     try:
         return version(package_name)
@@ -306,6 +611,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="""
 Examples:
   python main.py doctor
+  python main.py quality-report
+  python main.py validation-report
   python main.py build --start 20250101 --end 20250131 --enrich
   python main.py train --filter-region Gyeonggi
   python main.py recommend --notice-json sample_notice.json
@@ -375,6 +682,93 @@ Examples:
     p_stats = sub.add_parser("stats", help="Print database summary statistics")
     p_stats.add_argument("--db", default=None, help="SQLite database path")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_quality = sub.add_parser(
+        "quality-report",
+        help="Print a database quality report",
+        description="Summarize completeness, readiness, and anomaly counts for the SQLite database.",
+    )
+    p_quality.add_argument("--db", default=None, help="SQLite database path")
+    p_quality.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+    p_quality.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the report to disk instead of stdout",
+    )
+    p_quality.add_argument(
+        "--min-training-rows",
+        type=int,
+        default=30,
+        metavar="N",
+        help="Warning threshold for training-ready rows",
+    )
+    p_quality.set_defaults(func=cmd_quality_report)
+
+    p_validation = sub.add_parser(
+        "validation-report",
+        help="Print a retrospective validation report",
+        description="Summarize calibration and backtest scaffolding against historical rows.",
+    )
+    p_validation.add_argument("--db", default=None, help="SQLite database path")
+    p_validation.add_argument("--model", default=None, help="Model bundle path (.pkl)")
+    p_validation.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+    p_validation.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the report to disk instead of stdout",
+    )
+    p_validation.add_argument(
+        "--filter-region",
+        dest="filter_region",
+        action="append",
+        metavar="KW",
+        default=[],
+        help="Validation region filter; repeatable",
+    )
+    p_validation.add_argument(
+        "--filter-work-type",
+        dest="filter_work_type",
+        action="append",
+        metavar="KW",
+        default=[],
+        help="Validation work-type filter; repeatable",
+    )
+    p_validation.add_argument("--date-start", default=None, metavar="YYYY-MM-DD", help="Validation start date")
+    p_validation.add_argument("--date-end", default=None, metavar="YYYY-MM-DD", help="Validation end date")
+    p_validation.add_argument(
+        "--max-rows",
+        type=int,
+        default=50,
+        metavar="N",
+        help="Maximum retrospective rows to evaluate",
+    )
+    p_validation.add_argument(
+        "--mc-samples",
+        type=int,
+        default=1000,
+        metavar="N",
+        help="Monte Carlo samples per retrospective row",
+    )
+    p_validation.add_argument(
+        "--tick",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Tick size for retrospective bid rounding",
+    )
+    p_validation.set_defaults(func=cmd_validation_report)
 
     p_doctor = sub.add_parser("doctor", help="Check local environment and runtime assets")
     p_doctor.add_argument("--db", default=None, help="SQLite database path")

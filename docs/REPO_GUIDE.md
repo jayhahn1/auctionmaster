@@ -18,9 +18,11 @@ Anything that is imported by other Python modules should live here.
 - `db.py`: SQLite schema and data access
 - `features.py`: feature preparation
 - `ingest.py`: collection and normalization flow
+- `quality.py`: data quality reporting and readiness summaries
 - `train.py`: model training
+- `validation.py`: retrospective calibration and backtest reporting
 - `recommend.py`: recommendation logic
-- `ui/app.py`: Streamlit user interface
+- `ui/app.py`: Streamlit user interface, including operator report views
 
 ### `scripts/`
 
@@ -47,6 +49,14 @@ Lightweight regression coverage for the refactored foundation.
 Keep fast smoke tests here so structural changes can be checked without live API calls.
 - `test_foundation_smoke.py`: config, doctor, recommendation path, sample payload
 - `test_ingest_db_smoke.py`: ingest normalization, region filtering, SQLite helpers
+- `test_api_client_smoke.py`: API pagination, body extraction, XML fallback
+- `test_train_cli_smoke.py`: training bundle output path
+- `test_cli_commands_smoke.py`: build, stats, and recommend CLI flows
+- `test_scripts_smoke.py`: deterministic helper coverage for operator scripts
+- `test_quality_report_smoke.py`: data quality report module and CLI output
+- `test_run_metadata_smoke.py`: build/train metadata persistence through real flow entrypoints
+- `test_validation_report_smoke.py`: validation report module and CLI output
+- `test_ui_reports_smoke.py`: Streamlit-facing report loaders for quality and validation views
 
 ### Root wrappers
 
@@ -80,6 +90,10 @@ If a step materially changes repository state, update `docs/STATUS.md` in the sa
 
 - use `python -m unittest tests.test_foundation_smoke -v` as the minimum regression check after foundational changes
 - use `python -m unittest tests.test_ingest_db_smoke -v` after touching ingest or SQLite behavior
+- use `python -m unittest tests.test_quality_report_smoke -v` after touching data-quality reporting
+- use `python -m unittest tests.test_run_metadata_smoke -v` after touching build/train run persistence
+- use `python -m unittest tests.test_validation_report_smoke -v` after touching validation/backtest reporting
+- use `python -m unittest tests.test_ui_reports_smoke -v` after touching Streamlit report loaders
 - add broader test coverage as ingest, training, and UI flows are stabilized
 
 ## Rules For New Files
@@ -116,3 +130,5 @@ This keeps old scripts and existing operator habits stable.
 - add tests for CLI, ingest normalization, and recommendation math
 - split the Streamlit app into smaller UI modules
 - add richer validation around data freshness, model freshness, and API health
+- persist report artifacts so quality and validation snapshots can be compared over time
+- add richer run-history views on top of the persisted build/train metadata
