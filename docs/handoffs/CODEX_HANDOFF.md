@@ -145,11 +145,17 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - `python -m py_compile auctionmaster/ui/app.py`
 - `python main.py --help`
 
+### Branch / PR
+
+- branch: `feature/smoke-tests-foundation`
+- latest commit: `cbabba5` (`Stabilize core workflows and add operator reporting`)
+- PR: [#1](https://github.com/jayhahn1/auctionmaster/pull/1)
+
 ### Risks
 
 - test coverage is still smoke-level and does not yet cover live API calls or end-to-end scheduled workflows
 - validation reporting is retrospective and currently samples recent rows rather than running a full rolling time split
-- the current work is on branch `feature/smoke-tests-foundation`; PR has not been opened yet
+- the current work is on branch `feature/smoke-tests-foundation`; PR #1 is open and waiting for review
 
 ### Next Step
 
