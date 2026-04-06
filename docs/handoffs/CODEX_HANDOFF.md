@@ -80,6 +80,31 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - defaulted validation scope to the latest recorded train run when explicit filters are not provided
 - surfaced quality and validation snapshots in the Streamlit `Reports` tab
 - added smoke tests for validation report generation, CLI rendering, JSON export, and Streamlit-facing report loaders
+- added SQLite-backed `report_snapshots` persistence for saved quality and validation outputs
+- added `report-history` CLI output plus `--save` support for `quality-report` and `validation-report`
+- extended the Streamlit `Reports` tab with explicit snapshot-save actions and recent history tables
+- added smoke tests for report snapshot persistence/history and for UI-side history round-trips
+- added `auctionmaster/reporting.py` for shared current-vs-snapshot comparison logic
+- current quality and validation reports now compare themselves to the latest saved snapshot of the same type
+- extended CLI and Streamlit output to show the latest-snapshot comparison block when history exists
+- added smoke tests for CLI/UI comparison behavior on top of the saved snapshot flows
+- added `list_build_runs` / `list_train_runs` helpers for ordered run metadata history
+- extended the Streamlit `Reports` tab with build/train run history tables and summary metrics
+- added smoke coverage for run-history ordering and UI run-history loaders
+- added a first monthly drift summary to validation reports using recent month buckets and a short rolling baseline
+- extended the validation CLI and Streamlit report views to surface drift status and per-metric monthly deltas
+- added a terminal-side `run-history` CLI command so operators can review build/train executions without Streamlit
+- expanded CLI and validation smoke tests to cover drift output and run-history rendering
+- added selected-snapshot comparison for quality and validation reports in both CLI and Streamlit
+- added snapshot lookup helpers so report comparison is no longer limited to the latest saved snapshot
+- expanded report-history and UI smoke tests to cover selected-snapshot comparison flows
+- added workspace-level VS Code Python settings so `.env` values can be injected into integrated terminals
+- added `snapshot-compare` CLI output for direct saved snapshot vs saved snapshot diffs
+- extended the Streamlit `Reports` tab with saved snapshot-pair comparison for both quality and validation history
+- expanded report-history/UI smoke tests to cover saved snapshot-pair comparison flows
+- added `validation-trend` CLI output for saved validation snapshot trend review
+- extended the Streamlit `Reports` tab with a saved validation trend summary derived from snapshot history
+- expanded report-history/UI smoke tests to cover saved validation trend flows
 
 ### Files Touched
 
@@ -91,10 +116,12 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - `auctionmaster/recommend.py`
 - `auctionmaster/ingest.py`
 - `auctionmaster/quality.py`
+- `auctionmaster/reporting.py`
 - `auctionmaster/validation.py`
 - `auctionmaster/db.py`
 - `auctionmaster/train.py`
 - `auctionmaster/ui/app.py`
+- `tests/test_report_history_smoke.py`
 - `scripts/auto_collector.py`
 - `scripts/api_watcher.py`
 - `scripts/base_amount_watcher.py`
@@ -119,6 +146,7 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - `tests/test_run_metadata_smoke.py`
 - `tests/test_validation_report_smoke.py`
 - `tests/test_ui_reports_smoke.py`
+- `tests/test_report_history_smoke.py`
 - `sample_notice.json`
 
 ### Commands Run
@@ -144,19 +172,36 @@ Normal delivery should happen through a feature branch and pull request, not a d
 - `python -m unittest tests.test_foundation_smoke tests.test_ingest_db_smoke tests.test_api_client_smoke tests.test_train_cli_smoke tests.test_cli_commands_smoke tests.test_scripts_smoke tests.test_quality_report_smoke tests.test_run_metadata_smoke tests.test_validation_report_smoke tests.test_ui_reports_smoke -v`
 - `python -m py_compile auctionmaster/ui/app.py`
 - `python main.py --help`
+- `python -m unittest tests.test_quality_report_smoke tests.test_validation_report_smoke tests.test_report_history_smoke tests.test_ui_reports_smoke -v`
+- `python -m py_compile auctionmaster/db.py auctionmaster/cli.py auctionmaster/ui/app.py`
+- `python main.py --help`
+- `python -m py_compile auctionmaster/reporting.py auctionmaster/db.py auctionmaster/cli.py auctionmaster/ui/app.py`
+- `python -m unittest tests.test_run_metadata_smoke tests.test_ui_reports_smoke -v`
+- `python -m unittest tests.test_validation_report_smoke tests.test_cli_commands_smoke tests.test_ui_reports_smoke -v`
+- `python -m py_compile auctionmaster/validation.py auctionmaster/cli.py auctionmaster/ui/app.py`
+- `python -m unittest tests.test_report_history_smoke tests.test_ui_reports_smoke -v`
+- `python -m py_compile auctionmaster/reporting.py auctionmaster/cli.py auctionmaster/ui/app.py`
+- `Get-ChildItem -Force .vscode`
+- `Test-Path .env`
 
 ### Branch / PR
 
-- branch: `feature/smoke-tests-foundation`
-- latest commit: `cbabba5` (`Stabilize core workflows and add operator reporting`)
-- PR: [#1](https://github.com/jayhahn1/auctionmaster/pull/1)
+- branch: `feature/report-history-snapshots`
+- base context branch: `feature/smoke-tests-foundation`
+- latest reviewed PR under the base branch: [#1](https://github.com/jayhahn1/auctionmaster/pull/1)
+- follow-up PR for snapshot history work: not opened yet
 
 ### Risks
 
 - test coverage is still smoke-level and does not yet cover live API calls or end-to-end scheduled workflows
 - validation reporting is retrospective and currently samples recent rows rather than running a full rolling time split
-- the current work is on branch `feature/smoke-tests-foundation`; PR #1 is open and waiting for review
+- the new drift summary is intentionally lightweight and is based on month buckets rather than formal drift statistics or saved-snapshot trend analysis
+- report snapshot retention is not yet managed for long-lived databases
+- snapshot comparison now supports latest, selected, and saved-pair diffs, and validation history now has a first saved-trend summary
+- run and snapshot history still do not support filtering, pagination, or retention management
+- the workspace now enables `.env` injection for VS Code terminals, but a real `.env` file still has to be created locally
+- the current work is on branch `feature/report-history-snapshots`; PR is not opened yet
 
 ### Next Step
 
-- persist report artifacts and add run-history comparisons so operators can review quality and validation trends over time
+- add richer rolling-window or chart-style validation trend views and start tying trend severity to explicit operator actions

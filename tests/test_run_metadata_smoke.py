@@ -11,7 +11,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from auctionmaster import ingest, train
-from auctionmaster.db import db_session, get_latest_build_run, get_latest_train_run, init_db, upsert_tender
+from auctionmaster.db import (
+    create_build_run,
+    create_train_run,
+    db_session,
+    get_latest_build_run,
+    get_latest_train_run,
+    init_db,
+    list_build_runs,
+    list_train_runs,
+    upsert_tender,
+)
 
 
 TEST_TEMP_ROOT = Path(__file__).resolve().parents[1] / ".tmp_test"
@@ -175,6 +185,75 @@ class TrainRunMetadataSmokeTests(unittest.TestCase):
             self.assertEqual(run["status"], "failed")
             self.assertEqual(run["raw_training_rows"], 0)
             self.assertIn("No training records", run["error_message"])
+
+    def test_list_run_histories_return_newest_first(self) -> None:
+        with sandbox_workdir() as tmp_path:
+            db_path = tmp_path / "history.db"
+            init_db(str(db_path))
+
+            with db_session(str(db_path)) as conn:
+                create_build_run(
+                    conn,
+                    {
+                        "started_at": "2026-03-01T00:00:00+00:00",
+                        "completed_at": "2026-03-01T00:10:00+00:00",
+                        "status": "completed",
+                        "db_path": str(db_path),
+                        "start_date": "2026-03-01",
+                        "end_date": "2026-03-01",
+                        "filter_regions": ["Gyeonggi"],
+                        "opening_rows": 1,
+                    },
+                )
+                latest_build_id = create_build_run(
+                    conn,
+                    {
+                        "started_at": "2026-03-02T00:00:00+00:00",
+                        "completed_at": "2026-03-02T00:10:00+00:00",
+                        "status": "failed",
+                        "db_path": str(db_path),
+                        "start_date": "2026-03-02",
+                        "end_date": "2026-03-02",
+                        "filter_regions": [],
+                        "error_message": "sample failure",
+                    },
+                )
+                create_train_run(
+                    conn,
+                    {
+                        "started_at": "2026-03-01T01:00:00+00:00",
+                        "completed_at": "2026-03-01T01:05:00+00:00",
+                        "status": "completed",
+                        "db_path": str(db_path),
+                        "model_path": str(tmp_path / "model-a.pkl"),
+                        "filter_regions": ["Gyeonggi"],
+                        "filter_work_types": ["Landscape construction"],
+                        "raw_training_rows": 12,
+                    },
+                )
+                latest_train_id = create_train_run(
+                    conn,
+                    {
+                        "started_at": "2026-03-02T01:00:00+00:00",
+                        "completed_at": "2026-03-02T01:05:00+00:00",
+                        "status": "failed",
+                        "db_path": str(db_path),
+                        "model_path": str(tmp_path / "model-b.pkl"),
+                        "filter_regions": [],
+                        "filter_work_types": [],
+                        "error_message": "sample training failure",
+                    },
+                )
+
+                build_runs = list_build_runs(conn, limit=5)
+                train_runs = list_train_runs(conn, limit=5)
+
+            self.assertEqual(build_runs[0]["id"], latest_build_id)
+            self.assertEqual(build_runs[0]["status"], "failed")
+            self.assertEqual(build_runs[1]["filter_regions"], ["Gyeonggi"])
+            self.assertEqual(train_runs[0]["id"], latest_train_id)
+            self.assertEqual(train_runs[0]["status"], "failed")
+            self.assertEqual(train_runs[1]["filter_work_types"], ["Landscape construction"])
 
 
 if __name__ == "__main__":

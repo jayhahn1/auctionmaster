@@ -22,6 +22,7 @@ auctionmaster/
   ingest.py
   quality.py
   recommend.py
+  reporting.py
   train.py
   validation.py
   ui/
@@ -49,6 +50,7 @@ tests/
   test_foundation_smoke.py
   test_ingest_db_smoke.py
   test_quality_report_smoke.py
+  test_report_history_smoke.py
   test_run_metadata_smoke.py
   test_scripts_smoke.py
   test_train_cli_smoke.py
@@ -94,12 +96,20 @@ CLI:
 ```bash
 python main.py doctor
 python main.py quality-report
+python main.py quality-report --save
+python main.py quality-report --compare-snapshot-id 3
 python main.py validation-report
+python main.py validation-report --save
+python main.py validation-report --compare-snapshot-id 7
+python main.py validation-trend
+python main.py report-history --type all
+python main.py snapshot-compare --type quality --current-id 4 --previous-id 2
+python main.py run-history --type all
 python main.py stats
 python main.py build --start 20250101 --end 20250131 --enrich
 python main.py train --filter-region Gyeonggi
 python main.py recommend --notice-json sample_notice.json
-python -m unittest tests.test_foundation_smoke tests.test_ingest_db_smoke tests.test_api_client_smoke tests.test_train_cli_smoke tests.test_cli_commands_smoke tests.test_scripts_smoke tests.test_quality_report_smoke tests.test_run_metadata_smoke tests.test_validation_report_smoke tests.test_ui_reports_smoke -v
+python -m unittest tests.test_foundation_smoke tests.test_ingest_db_smoke tests.test_api_client_smoke tests.test_train_cli_smoke tests.test_cli_commands_smoke tests.test_scripts_smoke tests.test_quality_report_smoke tests.test_run_metadata_smoke tests.test_validation_report_smoke tests.test_report_history_smoke tests.test_ui_reports_smoke -v
 ```
 
 Streamlit:
@@ -113,7 +123,7 @@ The Streamlit operator app now includes:
 - `Overview` for workspace and data snapshot checks
 - `Recommend` for single-notice bid generation
 - `Bid Log` for manual decision tracking
-- `Reports` for quality and validation snapshots
+- `Reports` for quality and validation snapshots, monthly drift review, saved validation trend review, latest or selected-snapshot comparison, saved history, saved-snapshot pair comparison, and build/train run history
 - `Docs` for repository memory files
 
 Operational scripts:
