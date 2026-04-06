@@ -9,6 +9,7 @@ import shutil
 import unittest
 import uuid
 from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,9 +35,11 @@ def sandbox_workdir():
 def _seed_training_rows(db_path: Path, count: int = 12) -> None:
     init_db(str(db_path))
     with db_session(str(db_path)) as conn:
+        start_dt = datetime(2026, 1, 5, 9, 0, 0)
         for index in range(count):
             base_amount = 100_000_000 + index * 1_500_000
             est_price = base_amount * (0.92 + index * 0.0015)
+            open_dt = start_dt + timedelta(days=index * 11)
             upsert_tender(
                 conn,
                 {
@@ -47,7 +50,7 @@ def _seed_training_rows(db_path: Path, count: int = 12) -> None:
                     "region": "Gyeonggi",
                     "work_type": "Landscape construction",
                     "base_amount": float(base_amount),
-                    "open_datetime": f"2026-03-{index + 1:02d} 09:00:00",
+                    "open_datetime": open_dt.strftime("%Y-%m-%d %H:%M:%S"),
                     "est_price": float(est_price),
                     "lower_rate": 89.745,
                 },
@@ -90,6 +93,9 @@ class ValidationReportSmokeTests(unittest.TestCase):
             self.assertIn("valid_rate", report["backtest"])
             self.assertIsNotNone(report["recent_train_run"])
             self.assertGreaterEqual(len(report["periods"]), 1)
+            self.assertIn("drift_summary", report)
+            self.assertIn(report["drift_summary"]["status"], {"stable", "watch", "alert"})
+            self.assertGreaterEqual(len(report["drift_summary"]["signals"]), 1)
 
     def test_cmd_validation_report_prints_text_output(self) -> None:
         with sandbox_workdir() as tmp_path:
@@ -134,6 +140,7 @@ class ValidationReportSmokeTests(unittest.TestCase):
             self.assertIn("AuctionMaster Validation Report", rendered)
             self.assertIn("Calibration", rendered)
             self.assertIn("Backtest", rendered)
+            self.assertIn("Monthly Drift", rendered)
 
     def test_cmd_validation_report_writes_json_output(self) -> None:
         with sandbox_workdir() as tmp_path:
@@ -177,6 +184,7 @@ class ValidationReportSmokeTests(unittest.TestCase):
             self.assertEqual(payload["scope"]["evaluated_rows"], 5)
             self.assertIn("calibration", payload)
             self.assertIn("backtest", payload)
+            self.assertIn("drift_summary", payload)
 
 
 if __name__ == "__main__":

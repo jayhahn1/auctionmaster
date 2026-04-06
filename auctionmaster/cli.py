@@ -246,19 +246,55 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_report_comparison_snapshot(
+    conn,
+    report_type: str,
+    compare_snapshot_id: int | None,
+) -> tuple[dict | None, str]:
+    """Resolve either a selected snapshot id or the latest snapshot for comparison."""
+    from auctionmaster.db import get_latest_report_snapshot, get_report_snapshot_by_id
+
+    if compare_snapshot_id is not None:
+        snapshot = get_report_snapshot_by_id(conn, compare_snapshot_id, report_type=report_type)
+        if snapshot is None:
+            raise ValueError(
+                f"Snapshot #{compare_snapshot_id} was not found for report type '{report_type}'."
+            )
+        return snapshot, "selected"
+
+    return get_latest_report_snapshot(conn, report_type), "latest"
+
+
 def cmd_quality_report(args: argparse.Namespace) -> int:
     from auctionmaster.config import DB_PATH
-    from auctionmaster.db import db_session, init_db
+    from auctionmaster.db import create_report_snapshot, db_session, init_db
     from auctionmaster.quality import build_quality_report
+    from auctionmaster.reporting import build_report_comparison
 
     db_path = args.db or DB_PATH
     if not Path(db_path).exists():
         logger.error("DB file not found: %s", db_path)
         return 1
 
+    snapshot_id = None
     init_db(db_path)
     with db_session(db_path) as conn:
         report = build_quality_report(conn, min_training_rows=args.min_training_rows)
+        previous_snapshot, comparison_mode = _resolve_report_comparison_snapshot(
+            conn,
+            "quality",
+            getattr(args, "compare_snapshot_id", None),
+        )
+        report["comparison"] = build_report_comparison("quality", report, previous_snapshot)
+        report["comparison_mode"] = comparison_mode
+        if getattr(args, "save", False):
+            snapshot_id = create_report_snapshot(
+                conn,
+                "quality",
+                report,
+                db_path=db_path,
+                params={"min_training_rows": args.min_training_rows},
+            )
 
     if args.format == "json":
         rendered = json.dumps(report, ensure_ascii=False, indent=2)
@@ -271,6 +307,9 @@ def cmd_quality_report(args: argparse.Namespace) -> int:
         logger.info("Wrote quality report: %s", output_path)
     else:
         print(rendered)
+
+    if snapshot_id is not None:
+        logger.info("Saved quality snapshot: #%s", snapshot_id)
 
     return 0
 
@@ -399,6 +438,28 @@ def _render_quality_report(report: dict, db_path: str) -> str:
     else:
         lines.append("  - No immediate quality warnings.")
 
+    comparison = report.get("comparison")
+    if comparison:
+        lines.append("-" * width)
+        comparison_mode = report.get("comparison_mode", "latest")
+        heading = "Compared To Selected Snapshot" if comparison_mode == "selected" else "Compared To Latest Snapshot"
+        lines.append(f"  [{heading}]")
+        lines.append(
+            f"  Snapshot              #{comparison.get('previous_snapshot_id')} "
+            f"{comparison.get('previous_generated_at')}"
+        )
+        if comparison.get("previous_label"):
+            lines.append(f"  Label                 {comparison.get('previous_label')}")
+        lines.append(
+            f"  Warning delta         {comparison.get('warning_delta_display')} "
+            f"({comparison.get('warning_count_previous', 0)} -> {comparison.get('warning_count_current', 0)})"
+        )
+        for metric in comparison.get("metrics", []):
+            lines.append(
+                f"  {metric['label']:<20} {metric['previous_display']} -> "
+                f"{metric['current_display']} ({metric['delta_display']})"
+            )
+
     lines.append("=" * width)
     lines.append("")
     return "\n".join(lines)
@@ -406,7 +467,8 @@ def _render_quality_report(report: dict, db_path: str) -> str:
 
 def cmd_validation_report(args: argparse.Namespace) -> int:
     from auctionmaster.config import DB_PATH, MODEL_PATH
-    from auctionmaster.db import db_session, init_db
+    from auctionmaster.db import create_report_snapshot, db_session, init_db
+    from auctionmaster.reporting import build_report_comparison
     from auctionmaster.validation import build_validation_report
 
     db_path = args.db or DB_PATH
@@ -418,6 +480,7 @@ def cmd_validation_report(args: argparse.Namespace) -> int:
         logger.error("Model bundle not found: %s", model_path)
         return 1
 
+    snapshot_id = None
     init_db(db_path)
     with db_session(db_path) as conn:
         report = build_validation_report(
@@ -431,6 +494,30 @@ def cmd_validation_report(args: argparse.Namespace) -> int:
             tick=args.tick,
             n_mc_samples=args.mc_samples,
         )
+        previous_snapshot, comparison_mode = _resolve_report_comparison_snapshot(
+            conn,
+            "validation",
+            getattr(args, "compare_snapshot_id", None),
+        )
+        report["comparison"] = build_report_comparison("validation", report, previous_snapshot)
+        report["comparison_mode"] = comparison_mode
+        if getattr(args, "save", False):
+            snapshot_id = create_report_snapshot(
+                conn,
+                "validation",
+                report,
+                db_path=db_path,
+                model_path=model_path,
+                params={
+                    "filter_regions": getattr(args, "filter_region", None) or [],
+                    "filter_work_types": getattr(args, "filter_work_type", None) or [],
+                    "date_start": args.date_start,
+                    "date_end": args.date_end,
+                    "max_rows": args.max_rows,
+                    "mc_samples": args.mc_samples,
+                    "tick": args.tick,
+                },
+            )
 
     if args.format == "json":
         rendered = json.dumps(report, ensure_ascii=False, indent=2)
@@ -443,6 +530,9 @@ def cmd_validation_report(args: argparse.Namespace) -> int:
         logger.info("Wrote validation report: %s", output_path)
     else:
         print(rendered)
+
+    if snapshot_id is not None:
+        logger.info("Saved validation snapshot: #%s", snapshot_id)
 
     return 0
 
@@ -537,6 +627,25 @@ def _render_validation_report(report: dict, db_path: str, model_path: str) -> st
     else:
         lines.append("  (none)")
 
+    drift_summary = report.get("drift_summary", {})
+    lines.append("-" * width)
+    lines.append("  [Monthly Drift]")
+    lines.append(f"  Status                {drift_summary.get('status', '-')}")
+    lines.append(f"  Latest period         {drift_summary.get('latest_period') or '-'}")
+    baseline_periods = drift_summary.get("baseline_periods") or []
+    lines.append(
+        f"  Baseline periods      {', '.join(baseline_periods) if baseline_periods else '(none)'}"
+    )
+    drift_signals = drift_summary.get("signals", [])
+    if drift_signals:
+        for signal in drift_signals:
+            lines.append(
+                f"  {signal['label']:<20} {signal['baseline_display']} -> "
+                f"{signal['latest_display']} ({signal['delta_display']}, {signal['severity']})"
+            )
+    else:
+        lines.append(f"  {drift_summary.get('reason', 'No monthly drift summary available.')}")
+
     warnings = report.get("warnings", [])
     lines.append("-" * width)
     lines.append("  [Warnings]")
@@ -545,6 +654,374 @@ def _render_validation_report(report: dict, db_path: str, model_path: str) -> st
             lines.append(f"  - {warning}")
     else:
         lines.append("  - No immediate validation warnings.")
+
+    comparison = report.get("comparison")
+    if comparison:
+        lines.append("-" * width)
+        comparison_mode = report.get("comparison_mode", "latest")
+        heading = "Compared To Selected Snapshot" if comparison_mode == "selected" else "Compared To Latest Snapshot"
+        lines.append(f"  [{heading}]")
+        lines.append(
+            f"  Snapshot              #{comparison.get('previous_snapshot_id')} "
+            f"{comparison.get('previous_generated_at')}"
+        )
+        if comparison.get("previous_label"):
+            lines.append(f"  Label                 {comparison.get('previous_label')}")
+        lines.append(
+            f"  Warning delta         {comparison.get('warning_delta_display')} "
+            f"({comparison.get('warning_count_previous', 0)} -> {comparison.get('warning_count_current', 0)})"
+        )
+        for metric in comparison.get("metrics", []):
+            lines.append(
+                f"  {metric['label']:<24} {metric['previous_display']} -> "
+                f"{metric['current_display']} ({metric['delta_display']})"
+            )
+
+    lines.append("=" * width)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cmd_report_history(args: argparse.Namespace) -> int:
+    from auctionmaster.config import DB_PATH
+    from auctionmaster.db import db_session, init_db, list_report_snapshots
+
+    db_path = args.db or DB_PATH
+    if not Path(db_path).exists():
+        logger.error("DB file not found: %s", db_path)
+        return 1
+
+    report_type = None if args.report_type == "all" else args.report_type
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        snapshots = list_report_snapshots(
+            conn,
+            report_type=report_type,
+            limit=args.limit,
+        )
+
+    if args.format == "json":
+        rendered = json.dumps(snapshots, ensure_ascii=False, indent=2)
+    else:
+        rendered = _render_report_history(snapshots, db_path)
+
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8")
+        logger.info("Wrote report history: %s", output_path)
+    else:
+        print(rendered)
+
+    return 0
+
+
+def cmd_snapshot_compare(args: argparse.Namespace) -> int:
+    from auctionmaster.config import DB_PATH
+    from auctionmaster.db import db_session, get_report_snapshot_by_id, init_db
+    from auctionmaster.reporting import build_snapshot_pair_comparison
+
+    db_path = args.db or DB_PATH
+    if not Path(db_path).exists():
+        logger.error("DB file not found: %s", db_path)
+        return 1
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        current_snapshot = get_report_snapshot_by_id(conn, args.current_id, report_type=args.report_type)
+        previous_snapshot = get_report_snapshot_by_id(conn, args.previous_id, report_type=args.report_type)
+
+    if current_snapshot is None:
+        logger.error("Snapshot #%s was not found for type %s.", args.current_id, args.report_type)
+        return 1
+    if previous_snapshot is None:
+        logger.error("Snapshot #%s was not found for type %s.", args.previous_id, args.report_type)
+        return 1
+
+    comparison = build_snapshot_pair_comparison(args.report_type, current_snapshot, previous_snapshot)
+    if comparison is None:
+        logger.error("Could not compare snapshot #%s against #%s.", args.current_id, args.previous_id)
+        return 1
+
+    payload = {
+        "report_type": args.report_type,
+        "current_snapshot": current_snapshot,
+        "previous_snapshot": previous_snapshot,
+        "comparison": comparison,
+    }
+
+    if args.format == "json":
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    else:
+        rendered = _render_snapshot_compare(payload, db_path)
+
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8")
+        logger.info("Wrote snapshot comparison: %s", output_path)
+    else:
+        print(rendered)
+
+    return 0
+
+
+def cmd_validation_trend(args: argparse.Namespace) -> int:
+    from auctionmaster.config import DB_PATH
+    from auctionmaster.db import db_session, init_db, list_report_snapshots
+    from auctionmaster.reporting import build_validation_snapshot_trend
+
+    db_path = args.db or DB_PATH
+    if not Path(db_path).exists():
+        logger.error("DB file not found: %s", db_path)
+        return 1
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        snapshots = list_report_snapshots(conn, report_type="validation", limit=args.limit)
+
+    trend = build_validation_snapshot_trend(snapshots)
+
+    if args.format == "json":
+        rendered = json.dumps(trend, ensure_ascii=False, indent=2)
+    else:
+        rendered = _render_validation_trend(trend, db_path)
+
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8")
+        logger.info("Wrote validation trend: %s", output_path)
+    else:
+        print(rendered)
+
+    return 0
+
+
+def cmd_run_history(args: argparse.Namespace) -> int:
+    from auctionmaster.config import DB_PATH
+    from auctionmaster.db import db_session, init_db, list_build_runs, list_train_runs
+
+    db_path = args.db or DB_PATH
+    if not Path(db_path).exists():
+        logger.error("DB file not found: %s", db_path)
+        return 1
+
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        build_runs = list_build_runs(conn, limit=args.limit) if args.run_type in {"all", "build"} else []
+        train_runs = list_train_runs(conn, limit=args.limit) if args.run_type in {"all", "train"} else []
+
+    payload = {
+        "build_runs": build_runs,
+        "train_runs": train_runs,
+    }
+
+    if args.format == "json":
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    else:
+        rendered = _render_run_history(payload, db_path)
+
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8")
+        logger.info("Wrote run history: %s", output_path)
+    else:
+        print(rendered)
+
+    return 0
+
+
+def _render_report_history(snapshots: list[dict], db_path: str) -> str:
+    lines: list[str] = []
+    width = 96
+    lines.append("")
+    lines.append("=" * width)
+    lines.append("  AuctionMaster Report Snapshot History")
+    lines.append("=" * width)
+    lines.append(f"  DB file               {db_path}")
+    lines.append(f"  Snapshots             {len(snapshots):,}")
+    lines.append("-" * width)
+
+    if not snapshots:
+        lines.append("  No saved report snapshots.")
+        lines.append("=" * width)
+        lines.append("")
+        return "\n".join(lines)
+
+    for snapshot in snapshots:
+        summary = snapshot.get("summary", {})
+        lines.append(
+            f"  #{snapshot['id']:<4} {snapshot['report_type']:<10} "
+            f"{snapshot.get('generated_at') or snapshot.get('created_at')}"
+        )
+        if snapshot["report_type"] == "quality":
+            lines.append(
+                f"      tenders={summary.get('tenders', 0)} "
+                f"training_ready={summary.get('training_ready_rows', 0)} "
+                f"warnings={summary.get('warning_count', 0)} "
+                f"anomalies={summary.get('anomaly_count', 0)}"
+            )
+        elif snapshot["report_type"] == "validation":
+            valid_rate = summary.get("valid_rate")
+            q50_coverage = summary.get("q50_coverage")
+            lines.append(
+                f"      rows={summary.get('evaluated_rows', 0)} "
+                f"valid={(valid_rate * 100):.2f}% "
+                f"q50={(q50_coverage * 100):.2f}% "
+                f"warnings={summary.get('warning_count', 0)}"
+                if valid_rate is not None and q50_coverage is not None
+                else f"      rows={summary.get('evaluated_rows', 0)} "
+                f"warnings={summary.get('warning_count', 0)}"
+            )
+        else:
+            lines.append(f"      warnings={summary.get('warning_count', 0)}")
+
+        if snapshot.get("label"):
+            lines.append(f"      label={snapshot['label']}")
+
+    lines.append("=" * width)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_snapshot_compare(payload: dict[str, dict], db_path: str) -> str:
+    comparison = payload["comparison"]
+    current_snapshot = payload["current_snapshot"]
+    previous_snapshot = payload["previous_snapshot"]
+
+    lines: list[str] = []
+    width = 96
+    lines.append("")
+    lines.append("=" * width)
+    lines.append("  AuctionMaster Snapshot Comparison")
+    lines.append("=" * width)
+    lines.append(f"  DB file               {db_path}")
+    lines.append(f"  Report type           {payload['report_type']}")
+    lines.append(
+        f"  Current snapshot      #{current_snapshot.get('id')} "
+        f"{comparison.get('current_generated_at') or '-'}"
+    )
+    if comparison.get("current_label"):
+        lines.append(f"  Current label         {comparison.get('current_label')}")
+    lines.append(
+        f"  Previous snapshot     #{previous_snapshot.get('id')} "
+        f"{comparison.get('previous_generated_at') or '-'}"
+    )
+    if comparison.get("previous_label"):
+        lines.append(f"  Previous label        {comparison.get('previous_label')}")
+    lines.append("-" * width)
+    lines.append(
+        f"  Warning delta         {comparison.get('warning_delta_display')} "
+        f"({comparison.get('warning_count_previous', 0)} -> {comparison.get('warning_count_current', 0)})"
+    )
+    for metric in comparison.get("metrics", []):
+        lines.append(
+            f"  {metric['label']:<24} {metric['previous_display']} -> "
+            f"{metric['current_display']} ({metric['delta_display']})"
+        )
+    lines.append("=" * width)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_validation_trend(trend: dict[str, Any], db_path: str) -> str:
+    lines: list[str] = []
+    width = 96
+    lines.append("")
+    lines.append("=" * width)
+    lines.append("  AuctionMaster Validation Snapshot Trend")
+    lines.append("=" * width)
+    lines.append(f"  DB file               {db_path}")
+    lines.append(f"  Status                {trend.get('status', '-')}")
+    lines.append(f"  Snapshots considered  {trend.get('snapshots_considered', 0):,}")
+    lines.append(f"  Latest snapshot       #{trend.get('latest_snapshot_id') or '-'} {trend.get('latest_generated_at') or '-'}")
+    if trend.get("latest_label"):
+        lines.append(f"  Latest label          {trend.get('latest_label')}")
+    baseline_ids = trend.get("baseline_snapshot_ids") or []
+    lines.append(
+        f"  Baseline snapshots    {', '.join('#' + str(snapshot_id) for snapshot_id in baseline_ids) if baseline_ids else '(none)'}"
+    )
+    lines.append("-" * width)
+    lines.append("  [Signals]")
+    signals = trend.get("signals", [])
+    if signals:
+        for signal in signals:
+            lines.append(
+                f"  {signal['label']:<24} {signal['baseline_display']} -> "
+                f"{signal['latest_display']} ({signal['delta_display']}, {signal['severity']})"
+            )
+    else:
+        lines.append(f"  {trend.get('reason', 'No validation trend signals available.')}")
+
+    lines.append("-" * width)
+    lines.append("  [History]")
+    history = trend.get("history", [])
+    if history:
+        for row in history[-5:]:
+            lines.append(
+                f"  #{row['snapshot_id']:<4} {row.get('generated_at') or '-'} "
+                f"valid={row.get('valid_rate_pct')} "
+                f"q50={row.get('q50_coverage_pct')} "
+                f"p_ratio_mae={row.get('p_ratio_mae')} "
+                f"warnings={row.get('warning_count', 0)}"
+            )
+    else:
+        lines.append("  No saved validation snapshots.")
+
+    lines.append("=" * width)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_run_history(payload: dict[str, list[dict]], db_path: str) -> str:
+    build_runs = payload.get("build_runs", [])
+    train_runs = payload.get("train_runs", [])
+    lines: list[str] = []
+    width = 104
+    lines.append("")
+    lines.append("=" * width)
+    lines.append("  AuctionMaster Pipeline Run History")
+    lines.append("=" * width)
+    lines.append(f"  DB file               {db_path}")
+    lines.append(f"  Build runs            {len(build_runs):,}")
+    lines.append(f"  Train runs            {len(train_runs):,}")
+
+    lines.append("-" * width)
+    lines.append("  [Build Runs]")
+    if build_runs:
+        for run in build_runs:
+            lines.append(
+                f"  #{run['id']:<4} {run.get('status', '-'):>10}  "
+                f"{run.get('started_at') or '-'} -> {run.get('completed_at') or '-'}"
+            )
+            lines.append(
+                f"      range={run.get('start_date') or '-'}..{run.get('end_date') or '-'} "
+                f"regions={run.get('filter_regions') or 'ALL'} "
+                f"opening={run.get('opening_rows', 0)} reserve={run.get('reserve_price_rows', 0)} "
+                f"award={run.get('award_rows', 0)} tenders={run.get('total_tenders_after') or 0}"
+            )
+            if run.get("error_message"):
+                lines.append(f"      error={run['error_message']}")
+    else:
+        lines.append("  No build runs recorded.")
+
+    lines.append("-" * width)
+    lines.append("  [Train Runs]")
+    if train_runs:
+        for run in train_runs:
+            lines.append(
+                f"  #{run['id']:<4} {run.get('status', '-'):>10}  "
+                f"{run.get('started_at') or '-'} -> {run.get('completed_at') or '-'}"
+            )
+            lines.append(
+                f"      regions={run.get('filter_regions') or 'ALL'} "
+                f"work_types={run.get('filter_work_types') or 'ALL'} "
+                f"rows={run.get('raw_training_rows', 0)}->{run.get('prepared_rows', 0)} "
+                f"test_mae={run.get('test_mae') if run.get('test_mae') is not None else '-'} "
+                f"valid={((run.get('sim_valid_rate') or 0.0) * 100):.2f}%"
+            )
+            if run.get("error_message"):
+                lines.append(f"      error={run['error_message']}")
+    else:
+        lines.append("  No train runs recorded.")
 
     lines.append("=" * width)
     lines.append("")
@@ -612,7 +1089,13 @@ def build_parser() -> argparse.ArgumentParser:
 Examples:
   python main.py doctor
   python main.py quality-report
+  python main.py quality-report --compare-snapshot-id 3
   python main.py validation-report
+  python main.py validation-report --compare-snapshot-id 7
+  python main.py validation-trend
+  python main.py report-history --type all
+  python main.py snapshot-compare --type quality --current-id 4 --previous-id 2
+  python main.py run-history --type all
   python main.py build --start 20250101 --end 20250131 --enrich
   python main.py train --filter-region Gyeonggi
   python main.py recommend --notice-json sample_notice.json
@@ -708,6 +1191,18 @@ Examples:
         metavar="N",
         help="Warning threshold for training-ready rows",
     )
+    p_quality.add_argument(
+        "--save",
+        action="store_true",
+        help="Persist the generated report as a snapshot in SQLite",
+    )
+    p_quality.add_argument(
+        "--compare-snapshot-id",
+        type=int,
+        default=None,
+        metavar="ID",
+        help="Compare against a specific saved quality snapshot instead of the latest one",
+    )
     p_quality.set_defaults(func=cmd_quality_report)
 
     p_validation = sub.add_parser(
@@ -768,7 +1263,155 @@ Examples:
         metavar="N",
         help="Tick size for retrospective bid rounding",
     )
+    p_validation.add_argument(
+        "--save",
+        action="store_true",
+        help="Persist the generated report as a snapshot in SQLite",
+    )
+    p_validation.add_argument(
+        "--compare-snapshot-id",
+        type=int,
+        default=None,
+        metavar="ID",
+        help="Compare against a specific saved validation snapshot instead of the latest one",
+    )
     p_validation.set_defaults(func=cmd_validation_report)
+
+    p_history = sub.add_parser(
+        "report-history",
+        help="Show saved quality/validation snapshot history",
+        description="Print persisted report snapshot summaries from SQLite.",
+    )
+    p_history.add_argument("--db", default=None, help="SQLite database path")
+    p_history.add_argument(
+        "--type",
+        dest="report_type",
+        choices=("all", "quality", "validation"),
+        default="all",
+        help="Snapshot type filter",
+    )
+    p_history.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Maximum snapshots to print",
+    )
+    p_history.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+    p_history.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the history to disk instead of stdout",
+    )
+    p_history.set_defaults(func=cmd_report_history)
+
+    p_validation_trend = sub.add_parser(
+        "validation-trend",
+        help="Summarize trend across saved validation snapshots",
+        description="Review saved validation snapshot movement over time from SQLite history.",
+    )
+    p_validation_trend.add_argument("--db", default=None, help="SQLite database path")
+    p_validation_trend.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Maximum saved validation snapshots to analyze",
+    )
+    p_validation_trend.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+    p_validation_trend.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the trend report to disk instead of stdout",
+    )
+    p_validation_trend.set_defaults(func=cmd_validation_trend)
+
+    p_snapshot_compare = sub.add_parser(
+        "snapshot-compare",
+        help="Compare two saved report snapshots",
+        description="Diff two persisted quality or validation snapshots from SQLite.",
+    )
+    p_snapshot_compare.add_argument("--db", default=None, help="SQLite database path")
+    p_snapshot_compare.add_argument(
+        "--type",
+        dest="report_type",
+        choices=("quality", "validation"),
+        required=True,
+        help="Saved snapshot report type",
+    )
+    p_snapshot_compare.add_argument(
+        "--current-id",
+        type=int,
+        required=True,
+        metavar="ID",
+        help="Snapshot id to treat as the current/newer side",
+    )
+    p_snapshot_compare.add_argument(
+        "--previous-id",
+        type=int,
+        required=True,
+        metavar="ID",
+        help="Snapshot id to treat as the baseline side",
+    )
+    p_snapshot_compare.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+    p_snapshot_compare.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the comparison to disk instead of stdout",
+    )
+    p_snapshot_compare.set_defaults(func=cmd_snapshot_compare)
+
+    p_run_history = sub.add_parser(
+        "run-history",
+        help="Show recent build/train pipeline runs",
+        description="Print persisted build/train execution metadata from SQLite.",
+    )
+    p_run_history.add_argument("--db", default=None, help="SQLite database path")
+    p_run_history.add_argument(
+        "--type",
+        dest="run_type",
+        choices=("all", "build", "train"),
+        default="all",
+        help="Run type filter",
+    )
+    p_run_history.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Maximum runs to print for each selected type",
+    )
+    p_run_history.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format",
+    )
+    p_run_history.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the history to disk instead of stdout",
+    )
+    p_run_history.set_defaults(func=cmd_run_history)
 
     p_doctor = sub.add_parser("doctor", help="Check local environment and runtime assets")
     p_doctor.add_argument("--db", default=None, help="SQLite database path")

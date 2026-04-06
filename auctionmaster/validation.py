@@ -114,6 +114,124 @@ def _summarize_periods(rows: list[dict]) -> list[dict]:
     return summary
 
 
+def _format_drift_display(value: float, style: str) -> str:
+    """Format a drift metric for CLI/UI display."""
+    if style == "ratio_pct":
+        return f"{value * 100:.2f}%"
+    if style == "pct_points":
+        return f"{value:.2f}%"
+    return f"{value:.4f}"
+
+
+def _classify_drift_severity(
+    delta: float,
+    *,
+    larger_is_worse: bool,
+    watch_threshold: float,
+    alert_threshold: float,
+) -> str:
+    """Classify a metric delta into stable/watch/alert severity."""
+    worse_change = delta if larger_is_worse else -delta
+    if worse_change >= alert_threshold:
+        return "alert"
+    if worse_change >= watch_threshold:
+        return "watch"
+    return "stable"
+
+
+def _summarize_monthly_drift(periods: list[dict]) -> dict[str, Any]:
+    """Compare the latest month against a short rolling baseline."""
+    if len(periods) < 2:
+        latest_period = periods[-1]["period"] if periods else None
+        return {
+            "status": "insufficient_history",
+            "latest_period": latest_period,
+            "baseline_periods": [],
+            "periods_considered": len(periods),
+            "signals": [],
+            "reason": "Need at least two monthly buckets to evaluate drift.",
+        }
+
+    baseline_periods = periods[:-1][-3:]
+    latest_period = periods[-1]
+    signal_specs = [
+        {
+            "metric": "valid_rate",
+            "label": "Valid rate",
+            "style": "ratio_pct",
+            "larger_is_worse": False,
+            "watch_threshold": 0.03,
+            "alert_threshold": 0.08,
+        },
+        {
+            "metric": "invalid_below_rate",
+            "label": "Invalid below",
+            "style": "ratio_pct",
+            "larger_is_worse": True,
+            "watch_threshold": 0.02,
+            "alert_threshold": 0.05,
+        },
+        {
+            "metric": "invalid_above_rate",
+            "label": "Invalid above",
+            "style": "ratio_pct",
+            "larger_is_worse": True,
+            "watch_threshold": 0.02,
+            "alert_threshold": 0.05,
+        },
+        {
+            "metric": "est_price_abs_error_pct_mae",
+            "label": "Est abs err pct MAE",
+            "style": "pct_points",
+            "larger_is_worse": True,
+            "watch_threshold": 0.5,
+            "alert_threshold": 1.5,
+        },
+    ]
+
+    signals: list[dict[str, Any]] = []
+    severity_rank = {"stable": 0, "watch": 1, "alert": 2}
+    overall_status = "stable"
+
+    for spec in signal_specs:
+        baseline_value = float(np.mean([period[spec["metric"]] for period in baseline_periods]))
+        latest_value = float(latest_period[spec["metric"]])
+        delta = latest_value - baseline_value
+        severity = _classify_drift_severity(
+            delta,
+            larger_is_worse=spec["larger_is_worse"],
+            watch_threshold=spec["watch_threshold"],
+            alert_threshold=spec["alert_threshold"],
+        )
+        if severity_rank[severity] > severity_rank[overall_status]:
+            overall_status = severity
+        signals.append(
+            {
+                "metric": spec["metric"],
+                "label": spec["label"],
+                "severity": severity,
+                "latest": latest_value,
+                "baseline": baseline_value,
+                "delta": delta,
+                "latest_display": _format_drift_display(latest_value, spec["style"]),
+                "baseline_display": _format_drift_display(baseline_value, spec["style"]),
+                "delta_display": (
+                    f"{delta * 100:+.2f}%"
+                    if spec["style"] == "ratio_pct"
+                    else f"{delta:+.2f}%"
+                ),
+            }
+        )
+
+    return {
+        "status": overall_status,
+        "latest_period": latest_period["period"],
+        "baseline_periods": [period["period"] for period in baseline_periods],
+        "periods_considered": len(periods),
+        "signals": signals,
+    }
+
+
 def build_validation_report(
     conn,
     model_path: str = MODEL_PATH,
@@ -173,6 +291,14 @@ def build_validation_report(
         "errors": {},
         "backtest": {},
         "periods": [],
+        "drift_summary": {
+            "status": "insufficient_history",
+            "latest_period": None,
+            "baseline_periods": [],
+            "periods_considered": 0,
+            "signals": [],
+            "reason": "Need at least two monthly buckets to evaluate drift.",
+        },
         "recent_train_run": latest_train_run,
         "warnings": [],
     }
@@ -290,6 +416,7 @@ def build_validation_report(
         else 0.0,
     }
     report["periods"] = _summarize_periods(row_results)
+    report["drift_summary"] = _summarize_monthly_drift(report["periods"])
 
     if report["scope"]["sampled"]:
         report["warnings"].append(

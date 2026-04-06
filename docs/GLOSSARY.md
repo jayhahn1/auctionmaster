@@ -91,6 +91,15 @@ CLI and module-level summary of database completeness, training readiness, and a
 
 Retrospective calibration and backtest summary built from the current model bundle and historical rows.
 
+### Monthly Drift Summary
+
+A month-over-month validation view that compares the latest period against a short rolling baseline.
+This is used to spot worsening valid-rate, invalid-rate, or estimation-error patterns before changing model policy.
+
+### Report Snapshot
+
+Saved copy of a generated quality or validation report, stored in SQLite for later comparison.
+
 ### Build Run Metadata
 
 Persisted summary of one collection run, including date range, row counts, outcome status, and post-run DB totals.
@@ -106,6 +115,32 @@ The share of historical rows whose true `P_ratio` falls below a predicted quanti
 ### Backtest
 
 Replay-style evaluation that compares the recommended bid against historical lower-limit and estimated-price outcomes.
+
+### Report History
+
+The ordered set of saved quality and validation snapshots used to compare operational state across runs.
+
+### Report Comparison
+
+The diff view between the current quality or validation report and the latest saved snapshot of the same type.
+This now also supports comparing against a selected saved snapshot by ID.
+
+### Snapshot Pair Comparison
+
+The diff view between two already-saved snapshots of the same report type, without regenerating a current report first.
+
+### Validation Snapshot Trend
+
+A saved-history trend summary built from validation snapshots over time.
+This complements month-bucket drift by showing whether saved validation outputs are improving or degrading across runs.
+
+### Run History
+
+The ordered list of persisted build and train executions, available in both Streamlit and the `run-history` CLI command.
+
+### Run History
+
+The ordered log of build and train executions, including status, timing, filters, and result metrics.
 
 ### My Bids
 
