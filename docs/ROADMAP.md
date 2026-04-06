@@ -51,8 +51,16 @@ The current change set has moved into Phase 2 by introducing:
 - persisted build/train run metadata
 - a first `validation-report` command for calibration and backtest review
 - Streamlit report views for quality and validation snapshots
+- persisted report snapshots and a `report-history` command for later comparison
+- current-vs-latest snapshot comparison inside both the CLI reports and Streamlit operator UI
+- selected-snapshot comparison for quality and validation reports in both CLI and Streamlit
+- saved snapshot-to-snapshot comparison for historical operator review
+- saved validation-snapshot trend review for operator history analysis
+- build/train run-history views inside the Streamlit operator UI
+- a first monthly drift summary inside validation reporting
+- a terminal-side `run-history` command for operator use outside Streamlit
 - smoke coverage for data quality reporting
-- a cleaner baseline for later drift review and run-over-run comparison
+- a cleaner baseline for later selected-snapshot comparison and deeper drift review
 
 ## Tracking Rule
 

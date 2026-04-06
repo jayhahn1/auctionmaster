@@ -165,6 +165,30 @@ CREATE INDEX IF NOT EXISTS idx_train_runs_status
 """
 
 
+REPORT_SNAPSHOT_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS report_snapshots (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_type         TEXT    NOT NULL,
+    generated_at        TEXT,
+    db_path             TEXT,
+    model_path          TEXT,
+    label               TEXT,
+    params_json         TEXT,
+    summary_json        TEXT,
+    report_json         TEXT    NOT NULL,
+    source_build_run_id INTEGER,
+    source_train_run_id INTEGER,
+    created_at          TEXT    DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_report_snapshots_type_created
+    ON report_snapshots(report_type, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_report_snapshots_generated
+    ON report_snapshots(generated_at DESC);
+"""
+
+
 def _json_dumps(value: Any) -> str:
     """Serialize a JSON-friendly value for SQLite storage."""
     return json.dumps(value, ensure_ascii=False)
@@ -210,6 +234,7 @@ def init_db(db_path: str = DB_PATH) -> None:
         conn.executescript(SCHEMA_SQL)
         conn.executescript(MY_BIDS_SCHEMA_SQL)
         conn.executescript(RUN_METADATA_SCHEMA_SQL)
+        conn.executescript(REPORT_SNAPSHOT_SCHEMA_SQL)
     logger.info("DB initialized: %s", db_path)
 
 
@@ -376,6 +401,22 @@ def update_train_run(conn: sqlite3.Connection, run_id: int, record: dict) -> Non
     conn.execute(f"UPDATE train_runs SET {assignments} WHERE id = :run_id", params)
 
 
+def _decode_build_run_row(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a build-run SQLite row into a Python dictionary."""
+    payload = dict(row)
+    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
+    return payload
+
+
+def _decode_train_run_row(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a train-run SQLite row into a Python dictionary."""
+    payload = dict(row)
+    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
+    payload["filter_work_types"] = _json_loads(payload.pop("filter_work_types_json", None)) or []
+    payload["quantiles"] = _json_loads(payload.pop("quantiles_json", None)) or []
+    return payload
+
+
 def get_latest_build_run(conn: sqlite3.Connection) -> Optional[dict]:
     """Return the most recent build-run metadata row."""
     row = conn.execute(
@@ -383,9 +424,7 @@ def get_latest_build_run(conn: sqlite3.Connection) -> Optional[dict]:
     ).fetchone()
     if not row:
         return None
-    payload = dict(row)
-    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
-    return payload
+    return _decode_build_run_row(row)
 
 
 def get_latest_train_run(conn: sqlite3.Connection) -> Optional[dict]:
@@ -395,11 +434,193 @@ def get_latest_train_run(conn: sqlite3.Connection) -> Optional[dict]:
     ).fetchone()
     if not row:
         return None
+    return _decode_train_run_row(row)
+
+
+def list_build_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    """Return recent build-run metadata rows, newest first."""
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM build_runs
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    return [_decode_build_run_row(row) for row in rows]
+
+
+def list_train_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    """Return recent train-run metadata rows, newest first."""
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM train_runs
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    return [_decode_train_run_row(row) for row in rows]
+
+
+def _build_report_snapshot_summary(report_type: str, report: dict) -> dict[str, Any]:
+    """Extract a compact summary payload for later history views."""
+    warnings = report.get("warnings", [])
+    if report_type == "quality":
+        totals = report.get("totals", {})
+        training = report.get("training", {})
+        anomalies = report.get("anomalies", {})
+        recent_runs = report.get("recent_runs", {})
+        return {
+            "tenders": totals.get("tenders", 0),
+            "training_ready_rows": training.get("ready_rows", 0),
+            "warning_count": len(warnings),
+            "anomaly_count": int(sum(anomalies.values())) if anomalies else 0,
+            "latest_build_status": (recent_runs.get("build") or {}).get("status"),
+            "latest_train_status": (recent_runs.get("train") or {}).get("status"),
+        }
+
+    if report_type == "validation":
+        scope = report.get("scope", {})
+        calibration = report.get("calibration", {})
+        errors = report.get("errors", {})
+        backtest = report.get("backtest", {})
+        return {
+            "evaluated_rows": scope.get("evaluated_rows", 0),
+            "warning_count": len(warnings),
+            "filter_source": scope.get("filter_source"),
+            "q50_coverage": calibration.get("q50_coverage"),
+            "interval_20_80_coverage": calibration.get("interval_20_80_coverage"),
+            "valid_rate": backtest.get("valid_rate"),
+            "p_ratio_mae": errors.get("p_ratio_mae"),
+        }
+
+    return {"warning_count": len(warnings)}
+
+
+def create_report_snapshot(
+    conn: sqlite3.Connection,
+    report_type: str,
+    report: dict,
+    db_path: Optional[str] = None,
+    model_path: Optional[str] = None,
+    label: Optional[str] = None,
+    params: Optional[dict] = None,
+) -> int:
+    """Persist a generated report so operators can compare snapshots later."""
+    if report_type not in {"quality", "validation"}:
+        raise ValueError(f"Unsupported report snapshot type: {report_type}")
+
+    source_build_run_id = None
+    source_train_run_id = None
+    if report_type == "quality":
+        recent_runs = report.get("recent_runs", {})
+        source_build_run_id = (recent_runs.get("build") or {}).get("id")
+        source_train_run_id = (recent_runs.get("train") or {}).get("id")
+    elif report_type == "validation":
+        source_train_run_id = (report.get("recent_train_run") or {}).get("id")
+
+    payload = {
+        "report_type": report_type,
+        "generated_at": report.get("generated_at"),
+        "db_path": db_path,
+        "model_path": model_path,
+        "label": label,
+        "params_json": _json_dumps(params or {}),
+        "summary_json": _json_dumps(_build_report_snapshot_summary(report_type, report)),
+        "report_json": _json_dumps(report),
+        "source_build_run_id": source_build_run_id,
+        "source_train_run_id": source_train_run_id,
+    }
+    cursor = conn.execute(
+        """
+        INSERT INTO report_snapshots (
+            report_type, generated_at, db_path, model_path, label,
+            params_json, summary_json, report_json, source_build_run_id, source_train_run_id
+        ) VALUES (
+            :report_type, :generated_at, :db_path, :model_path, :label,
+            :params_json, :summary_json, :report_json, :source_build_run_id, :source_train_run_id
+        )
+        """,
+        payload,
+    )
+    return int(cursor.lastrowid)
+
+
+def list_report_snapshots(
+    conn: sqlite3.Connection,
+    report_type: Optional[str] = None,
+    limit: int = 20,
+) -> list[dict]:
+    """Return persisted report snapshots, newest first."""
+    if report_type and report_type not in {"quality", "validation"}:
+        raise ValueError(f"Unsupported report snapshot type: {report_type}")
+
+    params: list[Any] = []
+    where_sql = ""
+    if report_type:
+        where_sql = "WHERE report_type = ?"
+        params.append(report_type)
+
+    params.append(int(limit))
+    rows = conn.execute(
+        f"""
+        SELECT *
+        FROM report_snapshots
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+
+    return [_decode_report_snapshot_row(row) for row in rows]
+
+
+def _decode_report_snapshot_row(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a report snapshot SQLite row into a Python dictionary."""
     payload = dict(row)
-    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
-    payload["filter_work_types"] = _json_loads(payload.pop("filter_work_types_json", None)) or []
-    payload["quantiles"] = _json_loads(payload.pop("quantiles_json", None)) or []
+    payload["params"] = _json_loads(payload.pop("params_json", None)) or {}
+    payload["summary"] = _json_loads(payload.pop("summary_json", None)) or {}
+    payload["report"] = _json_loads(payload.pop("report_json", None)) or {}
     return payload
+
+
+def get_report_snapshot_by_id(
+    conn: sqlite3.Connection,
+    snapshot_id: int,
+    report_type: Optional[str] = None,
+) -> Optional[dict]:
+    """Return a specific saved snapshot, optionally filtered by report type."""
+    params: list[Any] = [int(snapshot_id)]
+    where_sql = "WHERE id = ?"
+    if report_type:
+        where_sql += " AND report_type = ?"
+        params.append(report_type)
+
+    row = conn.execute(
+        f"""
+        SELECT *
+        FROM report_snapshots
+        {where_sql}
+        LIMIT 1
+        """,
+        params,
+    ).fetchone()
+    if not row:
+        return None
+    return _decode_report_snapshot_row(row)
+
+
+def get_latest_report_snapshot(
+    conn: sqlite3.Connection,
+    report_type: str,
+) -> Optional[dict]:
+    """Return the most recent saved snapshot for a report type."""
+    snapshots = list_report_snapshots(conn, report_type=report_type, limit=1)
+    return snapshots[0] if snapshots else None
 
 
 def upsert_tender(conn: sqlite3.Connection, record: dict) -> None:

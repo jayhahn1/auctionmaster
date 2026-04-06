@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from auctionmaster import cli
-from auctionmaster.db import db_session, init_db, upsert_tender
+from auctionmaster.db import create_build_run, create_train_run, db_session, init_db, upsert_tender
 
 
 TEST_TEMP_ROOT = Path(__file__).resolve().parents[1] / ".tmp_test"
@@ -147,6 +147,103 @@ class StatsCliSmokeTests(unittest.TestCase):
             self.assertIn("Total tenders", rendered)
             self.assertIn(str(db_path), rendered)
             self.assertIn("1", rendered)
+
+
+class RunHistoryCliSmokeTests(unittest.TestCase):
+    def test_cmd_run_history_prints_text_output(self) -> None:
+        with sandbox_workdir() as tmp_path:
+            db_path = tmp_path / "runs.db"
+            init_db(str(db_path))
+
+            with db_session(str(db_path)) as conn:
+                create_build_run(
+                    conn,
+                    {
+                        "started_at": "2026-04-01T00:00:00+00:00",
+                        "completed_at": "2026-04-01T00:05:00+00:00",
+                        "status": "completed",
+                        "db_path": str(db_path),
+                        "start_date": "2026-04-01",
+                        "end_date": "2026-04-01",
+                        "filter_regions": ["Gyeonggi"],
+                        "opening_rows": 5,
+                        "reserve_price_rows": 4,
+                        "award_rows": 3,
+                        "total_tenders_after": 5,
+                    },
+                )
+                create_train_run(
+                    conn,
+                    {
+                        "started_at": "2026-04-01T01:00:00+00:00",
+                        "completed_at": "2026-04-01T01:03:00+00:00",
+                        "status": "completed",
+                        "db_path": str(db_path),
+                        "model_path": str(tmp_path / "model.pkl"),
+                        "filter_regions": ["Gyeonggi"],
+                        "filter_work_types": ["Landscape construction"],
+                        "raw_training_rows": 12,
+                        "prepared_rows": 12,
+                        "sim_valid_rate": 0.91,
+                        "test_mae": 0.0042,
+                    },
+                )
+
+            args = argparse.Namespace(
+                db=str(db_path),
+                run_type="all",
+                limit=5,
+                format="text",
+                output=None,
+            )
+            output = io.StringIO()
+
+            with redirect_stdout(output):
+                exit_code = cli.cmd_run_history(args)
+
+            self.assertEqual(exit_code, 0)
+            rendered = output.getvalue()
+            self.assertIn("AuctionMaster Pipeline Run History", rendered)
+            self.assertIn("Build Runs", rendered)
+            self.assertIn("Train Runs", rendered)
+            self.assertIn("completed", rendered)
+
+    def test_cmd_run_history_writes_json_for_filtered_type(self) -> None:
+        with sandbox_workdir() as tmp_path:
+            db_path = tmp_path / "runs.json.db"
+            output_path = tmp_path / "run-history.json"
+            init_db(str(db_path))
+
+            with db_session(str(db_path)) as conn:
+                create_train_run(
+                    conn,
+                    {
+                        "started_at": "2026-04-02T01:00:00+00:00",
+                        "completed_at": "2026-04-02T01:03:00+00:00",
+                        "status": "failed",
+                        "db_path": str(db_path),
+                        "model_path": str(tmp_path / "model.pkl"),
+                        "filter_regions": [],
+                        "filter_work_types": [],
+                        "error_message": "sample failure",
+                    },
+                )
+
+            args = argparse.Namespace(
+                db=str(db_path),
+                run_type="train",
+                limit=5,
+                format="json",
+                output=str(output_path),
+            )
+
+            exit_code = cli.cmd_run_history(args)
+
+            self.assertEqual(exit_code, 0)
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["build_runs"], [])
+            self.assertEqual(len(payload["train_runs"]), 1)
+            self.assertEqual(payload["train_runs"][0]["status"], "failed")
 
 
 if __name__ == "__main__":
