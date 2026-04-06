@@ -1,29 +1,17 @@
+"""Incremental collection helper for AuctionMaster.
+
+This script automates a simple operator flow:
+
+1. read the last collected end date from `auto_collector_state.json`
+2. collect the next missing date range up to yesterday
+3. optionally retrain the model after a successful build
+4. write the updated state back to disk
+
+It supports one-shot execution for cron/LaunchAgent usage and an optional loop
+mode for long-running local operation.
 """
-auto_collector.py
-=================
-?섎씪?ν꽣 怨듭궗 ?낆같 ?곗씠???먮룞 ?꾩쟻 ?섏쭛湲?
 
-湲곕뒫:
-  - DB??留덉?留??섏쭛 ?좎쭨瑜??뺤씤?섏뿬 ?꾨씫??湲곌컙???먮룞?쇰줈 梨꾩?
-  - ???곗씠???섏쭛 ?꾨즺 ??紐⑤뜽 ?ы븰??
-  - ?곕が 紐⑤뱶(--loop) ?먮뒗 1???ㅽ뻾 紐⑤뱶(湲곕낯) 吏??
-  - macOS LaunchAgent / cron ?먯꽌 1???ㅽ뻾 紐⑤뱶濡??몄텧?섎뒗 諛⑹떇??沅뚯옣
-
-?ㅽ뻾 ?덉떆:
-  # 1???ㅽ뻾 (LaunchAgent/cron 沅뚯옣)
-  python3 auto_collector.py
-
-  # ?뱀젙 ?좎쭨 踰붿쐞 媛뺤젣 ?섏쭛
-  python3 auto_collector.py --start 20260101 --end 20260303
-
-  # ?곕が 紐⑤뱶 (24?쒓컙留덈떎 諛섎났)
-  python3 auto_collector.py --loop --interval 86400
-
-?곹깭 ?뚯씪: auto_collector_state.json
-  {"last_end": "2025-12-31"}  ??留덉?留??섏쭛 醫낅즺??湲곕줉
-
-濡쒓렇 ?뚯씪: auto_collector.log
-"""
+from __future__ import annotations
 
 import argparse
 import json
@@ -34,27 +22,20 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-# ??? ?ㅼ젙 ?????????????????????????????????????????????????????????????????????
-REPO_ROOT    = Path(__file__).resolve().parents[1]
-STATE_FILE     = REPO_ROOT / "auto_collector_state.json"
-LOG_FILE       = REPO_ROOT / "auto_collector.log"
 
-KST            = timezone(timedelta(hours=9))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-# ?섏쭛???놁뿀??寃쎌슦 ???좎쭨遺???쒖옉
-DEFAULT_START  = date(2026, 1, 1)
+STATE_FILE = REPO_ROOT / "auto_collector_state.json"
+LOG_FILE = REPO_ROOT / "auto_collector.log"
 
-# ?섏쭛 醫낅즺?? ?댁젣 (?ㅻ뒛 ?곗씠?곕뒗 ?꾩쭅 ?꾧껐?섏? ?딆쓣 ???덉쓬)
-def _yesterday() -> date:
-    return datetime.now(KST).date() - timedelta(days=1)
-
-# 湲곕낯 ?꾪꽣 吏??
-FILTER_REGION  = "寃쎄린"
-
-# ?ы븰???щ? (???곗씠?곌? ?덉쓣 ?뚮쭔 ?ㅽ뻾)
+KST = timezone(timedelta(hours=9))
+DEFAULT_START = date(2026, 1, 1)
+FILTER_REGION = "\uacbd\uae30"
 TRAIN_AFTER_BUILD = True
 
-# ??? 濡쒓퉭 ?ㅼ젙 ????????????????????????????????????????????????????????????????
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -67,215 +48,221 @@ logging.basicConfig(
 logger = logging.getLogger("auto_collector")
 
 
-# ??? ?곹깭 愿由?????????????????????????????????????????????????????????????????
+def _yesterday() -> date:
+    """Return yesterday in Korea Standard Time."""
+    return datetime.now(KST).date() - timedelta(days=1)
+
 
 def _load_state() -> dict:
-    """?곹깭 ?뚯씪???쎌뒿?덈떎. ?놁쑝硫?鍮?dict 諛섑솚."""
-    if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except Exception as e:
-            logger.warning("?곹깭 ?뚯씪 ?쎄린 ?ㅽ뙣 (%s), 珥덇린?뷀빀?덈떎.", e)
-    return {}
+    """Load the incremental collection state from disk."""
+    if not STATE_FILE.exists():
+        return {}
+
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Could not read %s (%s). Starting from an empty state.", STATE_FILE, exc)
+        return {}
 
 
 def _save_state(state: dict) -> None:
-    """?곹깭 ?뚯씪???곷땲??"""
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    """Persist the incremental collection state."""
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def _get_last_end_date(state: dict) -> date:
-    """
-    留덉?留??섏쭛 醫낅즺?쇱쓣 諛섑솚?⑸땲??
-    ?곹깭 ?뚯씪???놁쑝硫?DEFAULT_START - 1??諛섑솚 (?댁씪 ?섏쭛 ?쒖옉 = DEFAULT_START).
+    """Return the last successful collection end date.
+
+    If the state file is missing or invalid, the day before `DEFAULT_START` is
+    returned so that the next run begins at `DEFAULT_START`.
     """
     raw = state.get("last_end")
     if raw:
         try:
             return date.fromisoformat(raw)
         except ValueError:
-            pass
+            logger.warning("Invalid last_end value in state file: %s", raw)
+
     return DEFAULT_START - timedelta(days=1)
 
 
-# ??? 鍮뚮뱶/?숈뒿 ?ㅽ뻾 ???????????????????????????????????????????????????????????
-
 def _run_build(start: date, end: date) -> int:
-    """
-    main.py build 瑜??ㅽ뻾?⑸땲??
-    諛섑솚媛? 醫낅즺 肄붾뱶 (0 = ?깃났)
-    """
-    cmd = [
-        sys.executable, str(REPO_ROOT / "main.py"), "build",
-        "--start", start.strftime("%Y%m%d"),
-        "--end",   end.strftime("%Y%m%d"),
+    """Run `main.py build` and tee output to a dated log file."""
+    command = [
+        sys.executable,
+        str(REPO_ROOT / "main.py"),
+        "build",
+        "--start",
+        start.strftime("%Y%m%d"),
+        "--end",
+        end.strftime("%Y%m%d"),
         "--enrich",
-        "--filter-region", FILTER_REGION,
+        "--filter-region",
+        FILTER_REGION,
     ]
-    logger.info("??build ?ㅽ뻾: %s ??%s", start, end)
-    logger.info("  紐낅졊: %s", " ".join(cmd))
+    logger.info("Running build for %s -> %s", start, end)
+    logger.info("Command: %s", " ".join(command))
 
-    # 鍮뚮뱶 濡쒓렇??auto_collector.log ? 蹂꾨룄 ?뚯씪???숈떆 湲곕줉
     build_log_path = REPO_ROOT / f"build_{start.strftime('%Y%m%d')}_{end.strftime('%Y%m%d')}.log"
     try:
-        with open(build_log_path, "w", encoding="utf-8") as lf:
-            proc = subprocess.Popen(
-                cmd,
+        with build_log_path.open("w", encoding="utf-8") as log_file:
+            process = subprocess.Popen(
+                command,
                 cwd=str(REPO_ROOT),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
+                bufsize=1,
             )
-            for line in proc.stdout:
+            assert process.stdout is not None
+
+            for line in process.stdout:
                 sys.stdout.write(line)
                 sys.stdout.flush()
-                lf.write(line)
-                lf.flush()
-            proc.wait()
-        return proc.returncode
+                log_file.write(line)
+                log_file.flush()
+
+            process.wait()
+        return process.returncode
     except Exception as exc:
-        logger.error("build ?ㅽ뻾 以??ㅻ쪟: %s", exc)
+        logger.error("Build execution failed: %s", exc)
         return 1
 
 
 def _run_train() -> int:
-    """
-    main.py train ???ㅽ뻾?⑸땲??
-    諛섑솚媛? 醫낅즺 肄붾뱶 (0 = ?깃났)
-    """
-    cmd = [
-        sys.executable, str(REPO_ROOT / "main.py"), "train",
-        "--filter-region", FILTER_REGION,
+    """Run `main.py train` using the default region filter."""
+    command = [
+        sys.executable,
+        str(REPO_ROOT / "main.py"),
+        "train",
+        "--filter-region",
+        FILTER_REGION,
     ]
-    logger.info("??train ?ㅽ뻾")
-    logger.info("  紐낅졊: %s", " ".join(cmd))
+    logger.info("Running train")
+    logger.info("Command: %s", " ".join(command))
+
     try:
-        proc = subprocess.run(
-            cmd,
+        process = subprocess.run(
+            command,
             cwd=str(REPO_ROOT),
             stdout=sys.stdout,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
+            check=False,
         )
-        return proc.returncode
+        return process.returncode
     except Exception as exc:
-        logger.error("train ?ㅽ뻾 以??ㅻ쪟: %s", exc)
+        logger.error("Train execution failed: %s", exc)
         return 1
 
 
-# ??? ?⑥씪 ?섏쭛 ?ъ씠????????????????????????????????????????????????????????????
-
 def collect_once(force_start: date | None = None, force_end: date | None = None) -> bool:
-    """
-    ?꾨씫???곗씠?곕? 1???섏쭛?섍퀬 紐⑤뜽???ы븰?듯빀?덈떎.
-
-    Parameters
-    ----------
-    force_start : 媛뺤젣 ?쒖옉??(None?대㈃ ?곹깭 ?뚯씪 湲곕컲 ?먮룞 寃곗젙)
-    force_end   : 媛뺤젣 醫낅즺??(None?대㈃ ?댁젣)
-
-    Returns
-    -------
-    bool : ???곗씠?곌? ?섏쭛?섏뿀?쇰㈃ True
-    """
-    state    = _load_state()
-    end_date = force_end if force_end else _yesterday()
+    """Run one incremental collection cycle."""
+    state = _load_state()
+    end_date = force_end or _yesterday()
 
     if force_start:
         start_date = force_start
     else:
-        last_end   = _get_last_end_date(state)
-        start_date = last_end + timedelta(days=1)
+        start_date = _get_last_end_date(state) + timedelta(days=1)
 
-    now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
     logger.info("=" * 60)
-    logger.info("?먮룞 ?섏쭛 ?쒖옉  (%s)", now_kst)
-    logger.info("?섏쭛 踰붿쐞: %s ??%s", start_date, end_date)
+    logger.info("Incremental collection start (%s)", datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST"))
+    logger.info("Collection window: %s -> %s", start_date, end_date)
     logger.info("=" * 60)
 
     if start_date > end_date:
-        logger.info("?섏쭛?????곗씠???놁쓬 (start=%s > end=%s).", start_date, end_date)
+        logger.info("No missing range to collect (start=%s > end=%s).", start_date, end_date)
         return False
 
-    # ?? 鍮뚮뱶 ?ㅽ뻾 ?????????????????????????????????????????????????????????????
-    rc = _run_build(start_date, end_date)
-    if rc != 0:
-        logger.error("??build ?ㅽ뙣 (rc=%d).  ?곹깭 ?뚯씪 媛깆떊 ????", rc)
+    build_rc = _run_build(start_date, end_date)
+    if build_rc != 0:
+        logger.error("Build failed (rc=%d). State file was not updated.", build_rc)
         return False
 
-    logger.info("??build ?깃났.")
-
-    # ?? ?곹깭 ???(醫낅즺??湲곕줉) ????????????????????????????????????????????????
-    state["last_end"]       = end_date.isoformat()
-    state["last_run"]       = datetime.now(KST).isoformat()
-    state["last_start"]     = start_date.isoformat()
+    logger.info("Build completed successfully.")
+    state["last_start"] = start_date.isoformat()
+    state["last_end"] = end_date.isoformat()
+    state["last_run"] = datetime.now(KST).isoformat()
     _save_state(state)
-    logger.info("?곹깭 ??? last_end=%s", end_date)
+    logger.info("State updated: last_end=%s", end_date)
 
-    # ?? 紐⑤뜽 ?ы븰?????????????????????????????????????????????????????????????
     if TRAIN_AFTER_BUILD:
-        rc_train = _run_train()
-        if rc_train == 0:
-            logger.info("??紐⑤뜽 ?ы븰???꾨즺.")
+        train_rc = _run_train()
+        if train_rc == 0:
+            logger.info("Retraining completed successfully.")
         else:
-            logger.warning("?좑툘 紐⑤뜽 ?ы븰???ㅽ뙣 (rc=%d).  ?댁쟾 紐⑤뜽 ?좎?.", rc_train)
+            logger.warning("Retraining failed (rc=%d). The previous model remains in place.", train_rc)
 
-    logger.info("?섏쭛 ?ъ씠???꾨즺.")
+    logger.info("Collection cycle complete.")
     return True
 
 
-# ??? 猷⑦봽 紐⑤뱶 ????????????????????????????????????????????????????????????????
-
 def collect_loop(interval_seconds: int) -> None:
-    """
-    interval_seconds 媛꾧꺽?쇰줈 collect_once 瑜?諛섎났?⑸땲??
-    Ctrl+C 濡?醫낅즺?⑸땲??
-    """
-    logger.info("猷⑦봽 紐⑤뱶 ?쒖옉  (interval=%d珥?= %.1f?쒓컙)", interval_seconds, interval_seconds / 3600)
+    """Repeat incremental collection forever, sleeping between runs."""
+    logger.info(
+        "Loop mode started (interval=%d seconds, %.1f hours)",
+        interval_seconds,
+        interval_seconds / 3600,
+    )
     while True:
         try:
             collect_once()
         except Exception as exc:
-            logger.error("?섏쭛 以??덉쇅 諛쒖깮: %s", exc, exc_info=True)
+            logger.error("Unexpected loop error: %s", exc, exc_info=True)
 
         next_run = datetime.now(KST) + timedelta(seconds=interval_seconds)
-        logger.info("?ㅼ쓬 ?섏쭛: %s KST  (%d珥???", next_run.strftime("%Y-%m-%d %H:%M:%S"), interval_seconds)
+        logger.info("Next run: %s KST (%d seconds)", next_run.strftime("%Y-%m-%d %H:%M:%S"), interval_seconds)
         time.sleep(interval_seconds)
 
 
-# ??? 吏꾩엯?????????????????????????????????????????????????????????????????????
-
-def _parse_date_arg(s: str) -> date:
+def _parse_date_arg(value: str) -> date:
+    """Parse a CLI date argument in `YYYYMMDD` or `YYYY-MM-DD` format."""
     for fmt in ("%Y%m%d", "%Y-%m-%d"):
         try:
-            return datetime.strptime(s, fmt).date()
+            return datetime.strptime(value, fmt).date()
         except ValueError:
             pass
-    raise argparse.ArgumentTypeError(f"?좎쭨 ?뺤떇 ?ㅻ쪟: '{s}' (YYYYMMDD ?먮뒗 YYYY-MM-DD ?ъ슜)")
+    raise argparse.ArgumentTypeError(
+        f"Invalid date value: {value!r} (expected YYYYMMDD or YYYY-MM-DD)"
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="auto_collector",
-        description="Incremental G2B collection and retraining helper",
+        description="Incremental G2B collection and retraining helper.",
     )
     parser.add_argument(
-        "--start", type=_parse_date_arg, default=None, metavar="YYYYMMDD",
-        help="媛뺤젣 ?쒖옉??(誘몄??????곹깭 ?뚯씪 湲곕컲 ?먮룞 寃곗젙)",
+        "--start",
+        type=_parse_date_arg,
+        default=None,
+        metavar="YYYYMMDD",
+        help="Force the collection start date instead of reading the state file.",
     )
     parser.add_argument(
-        "--end", type=_parse_date_arg, default=None, metavar="YYYYMMDD",
-        help="媛뺤젣 醫낅즺??(誘몄??????댁젣)",
+        "--end",
+        type=_parse_date_arg,
+        default=None,
+        metavar="YYYYMMDD",
+        help="Force the collection end date instead of using yesterday.",
     )
     parser.add_argument(
-        "--loop", action="store_true",
-        help="?곕が 紐⑤뱶: interval 媛꾧꺽?쇰줈 諛섎났 ?섏쭛",
+        "--loop",
+        action="store_true",
+        help="Keep collecting on a fixed interval.",
     )
     parser.add_argument(
-        "--interval", type=int, default=86400, metavar="SECONDS",
-        help="猷⑦봽 紐⑤뱶 諛섎났 媛꾧꺽 (湲곕낯: 86400 = 24?쒓컙)",
+        "--interval",
+        type=int,
+        default=86400,
+        metavar="SECONDS",
+        help="Loop interval in seconds. Default: 86400 (24 hours).",
     )
     args = parser.parse_args()
 
@@ -287,4 +274,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

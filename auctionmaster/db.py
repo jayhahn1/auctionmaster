@@ -1,58 +1,50 @@
-"""
-db.py
-=====
-SQLite ?ㅽ궎留??뺤쓽 諛?CRUD ?ы띁 ?⑥닔.
+"""SQLite schema and data-access helpers for AuctionMaster."""
 
-?뚯씠釉?
-  tenders        ??怨듦퀬 1嫄??⑥쐞 硫붿씤 ?곗씠??
-  reserve_prices ??蹂듭닔?덈퉬媛寃?(怨듦퀬??理쒕? 15嫄?
-  my_bids        ?????ъ같 ?대젰 (?깅줉/寃곌낵 異붿쟻)
-"""
+from __future__ import annotations
 
-import sqlite3
+import json
 import logging
+import sqlite3
 from contextlib import contextmanager
-from typing import Any, Generator, List, Optional
+from typing import Any, Generator, Optional
 
 from auctionmaster.config import DB_PATH
 
 logger = logging.getLogger(__name__)
 
-# ??? DDL ??????????????????????????????????????????????????????????????????????
+
 SCHEMA_SQL = """
--- ?낆같 怨듦퀬 硫붿씤 ?뚯씠釉?
 CREATE TABLE IF NOT EXISTS tenders (
-    notice_no        TEXT    NOT NULL,          -- ?낆같怨듦퀬踰덊샇
-    notice_ord       TEXT    NOT NULL,          -- ?낆같怨듦퀬李⑥닔
-    notice_name      TEXT,                      -- ?낆같怨듦퀬紐?
-    org_name         TEXT,                      -- 怨듦퀬湲곌?紐?ntceInsttNm) ?먮뒗 ?섏슂湲곌?紐?
-    region           TEXT,                      -- 怨듭궗?꾩옣 吏??챸 (?뚯깮 ?먮뒗 API)
-    work_type        TEXT,                      -- 二쇨났醫낅챸 (mainCnsttyNm)
-    base_amount      REAL,                      -- 湲곗큹湲덉븸 (bssamt, ??
-    open_datetime    TEXT,                      -- 媛쒖같?쇱떆 (ISO ?뺤떇)
-    est_price        REAL,                      -- ?덉젙媛寃?(plnprc, ?? ???듭떖 紐⑺몴蹂?섏쓽 遺꾩옄
-    win_bid          REAL,                      -- 理쒖쥌?숈같湲덉븸 (sucsfbidAmt, ??
-    second_bid       REAL,                      -- 2?쒖쐞 ?ъ같湲덉븸 (API?먯꽌 誘몄젣怨???NULL)
-    bidders_count    INTEGER,                   -- 李멸??낆껜??(prtcptCnum)
-    lower_rate       REAL,                      -- ?숈같?섑븳??(sucsfbidLwltRate, %)
-    openg_corp_info  TEXT,                      -- 媛쒖같?낆껜?뺣낫 ?먮Ц ("?낆껜紐?bizno^??쒖옄^湲덉븸^??)
-    raw_progress     TEXT,                      -- 媛쒖같?꾨즺/?좎같/?ъ엯李?
+    notice_no        TEXT    NOT NULL,
+    notice_ord       TEXT    NOT NULL,
+    notice_name      TEXT,
+    org_name         TEXT,
+    region           TEXT,
+    work_type        TEXT,
+    base_amount      REAL,
+    open_datetime    TEXT,
+    est_price        REAL,
+    win_bid          REAL,
+    second_bid       REAL,
+    bidders_count    INTEGER,
+    lower_rate       REAL,
+    openg_corp_info  TEXT,
+    raw_progress     TEXT,
     created_at       TEXT    DEFAULT CURRENT_TIMESTAMP,
     updated_at       TEXT    DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (notice_no, notice_ord)
 );
 
--- 蹂듭닔?덈퉬媛寃??곸꽭 ?뚯씠釉?(怨듦퀬 1嫄댁뿉 理쒕? 15嫄?
 CREATE TABLE IF NOT EXISTS reserve_prices (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     notice_no       TEXT    NOT NULL,
     notice_ord      TEXT    NOT NULL,
-    bid_clsfc_no    TEXT,                       -- ?낆같遺꾨쪟踰덊샇
-    rbid_no         TEXT,                       -- ?ъ엯李곕쾲??
-    seq_no          INTEGER,                    -- 蹂듭닔?덇??쒕쾲 (1~15)
-    reserve_price   REAL,                       -- 湲곗큹?덉젙媛寃?(bsisPlnprc, ??
-    is_drawn        INTEGER DEFAULT 0,          -- 異붿꺼?щ? (drwtYn: Y=1)
-    draw_count      INTEGER DEFAULT 0,          -- 異붿꺼?잛닔 (drwtNum)
+    bid_clsfc_no    TEXT,
+    rbid_no         TEXT,
+    seq_no          INTEGER,
+    reserve_price   REAL,
+    is_drawn        INTEGER DEFAULT 0,
+    draw_count      INTEGER DEFAULT 0,
     created_at      TEXT    DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (notice_no, notice_ord) REFERENCES tenders(notice_no, notice_ord)
 );
@@ -70,10 +62,126 @@ CREATE INDEX IF NOT EXISTS idx_reserve_notice
     ON reserve_prices(notice_no, notice_ord);
 """
 
-# ??? ?곌껐 愿由?????????????????????????????????????????????????????????????????
+
+MY_BIDS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS my_bids (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    notice_no        TEXT    NOT NULL UNIQUE,
+    notice_name      TEXT,
+    org_name         TEXT,
+    region           TEXT,
+    work_type        TEXT,
+    base_amount      REAL,
+    lower_rate       REAL,
+    bid_deadline     TEXT,
+    open_datetime    TEXT,
+    my_bid_amount    REAL,
+    my_bid_rate      REAL,
+    recommended_amt  REAL,
+    mc_valid_pct     REAL,
+    status           TEXT    DEFAULT 'pending',
+    actual_win_amt   REAL,
+    actual_lower_amt REAL,
+    is_my_win        INTEGER DEFAULT 0,
+    memo             TEXT,
+    registered_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TEXT    DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_mybids_status
+    ON my_bids(status);
+
+CREATE INDEX IF NOT EXISTS idx_mybids_open
+    ON my_bids(open_datetime);
+"""
+
+
+RUN_METADATA_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS build_runs (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at                  TEXT    NOT NULL,
+    completed_at                TEXT,
+    status                      TEXT    NOT NULL,
+    db_path                     TEXT,
+    start_date                  TEXT,
+    end_date                    TEXT,
+    chunk_days                  INTEGER,
+    enrich_notices              INTEGER DEFAULT 0,
+    filter_regions_json         TEXT,
+    total_days                  INTEGER,
+    opening_rows                INTEGER DEFAULT 0,
+    reserve_price_rows          INTEGER DEFAULT 0,
+    award_rows                  INTEGER DEFAULT 0,
+    notice_rows                 INTEGER DEFAULT 0,
+    filtered_out_rows           INTEGER DEFAULT 0,
+    total_tenders_after         INTEGER,
+    tenders_with_est_price_after INTEGER,
+    tenders_with_win_bid_after  INTEGER,
+    total_reserve_prices_after  INTEGER,
+    open_dt_min_after           TEXT,
+    open_dt_max_after           TEXT,
+    error_message               TEXT,
+    created_at                  TEXT    DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_build_runs_started
+    ON build_runs(started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_build_runs_status
+    ON build_runs(status);
+
+CREATE TABLE IF NOT EXISTS train_runs (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at                  TEXT    NOT NULL,
+    completed_at                TEXT,
+    status                      TEXT    NOT NULL,
+    db_path                     TEXT,
+    model_path                  TEXT,
+    test_ratio                  REAL,
+    filter_regions_json         TEXT,
+    filter_work_types_json      TEXT,
+    date_start                  TEXT,
+    date_end                    TEXT,
+    raw_training_rows           INTEGER DEFAULT 0,
+    prepared_rows               INTEGER DEFAULT 0,
+    n_train                     INTEGER DEFAULT 0,
+    n_test                      INTEGER DEFAULT 0,
+    test_mae                    REAL,
+    test_rmse                   REAL,
+    sim_valid_rate              REAL,
+    sim_inv_below               REAL,
+    sim_inv_above               REAL,
+    safety_margin               REAL,
+    quantiles_json              TEXT,
+    error_message               TEXT,
+    created_at                  TEXT    DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_train_runs_started
+    ON train_runs(started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_train_runs_status
+    ON train_runs(status);
+"""
+
+
+def _json_dumps(value: Any) -> str:
+    """Serialize a JSON-friendly value for SQLite storage."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _json_loads(value: Optional[str]) -> Any:
+    """Deserialize a JSON string when present."""
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
 
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
-    """WAL 紐⑤뱶, Row Factory ?ㅼ젙 ?ы븿 ?곌껐 諛섑솚."""
+    """Create a SQLite connection with the repository defaults enabled."""
     conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -84,13 +192,7 @@ def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
 
 @contextmanager
 def db_session(db_path: str = DB_PATH) -> Generator[sqlite3.Connection, None, None]:
-    """
-    而ㅻ컠/濡ㅻ갚???먮룞 泥섎━?섎뒗 而⑦뀓?ㅽ듃 留ㅻ땲?.
-
-    Usage:
-        with db_session() as conn:
-            conn.execute(...)
-    """
+    """Open a connection, commit on success, and roll back on failure."""
     conn = get_connection(db_path)
     try:
         yield conn
@@ -103,19 +205,208 @@ def db_session(db_path: str = DB_PATH) -> Generator[sqlite3.Connection, None, No
 
 
 def init_db(db_path: str = DB_PATH) -> None:
-    """?뚯씠釉붽낵 ?몃뜳?ㅻ? ?앹꽦?⑸땲??(?대? 議댁옱?섎㈃ 臾댁떆)."""
+    """Initialize both the tender tables and the operator bid log table."""
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.executescript(MY_BIDS_SCHEMA_SQL)
+        conn.executescript(RUN_METADATA_SCHEMA_SQL)
     logger.info("DB initialized: %s", db_path)
 
 
-# ??? CRUD ?ы띁 ????????????????????????????????????????????????????????????????
+def init_my_bids(db_path: str = DB_PATH) -> None:
+    """Initialize only the `my_bids` table."""
+    with db_session(db_path) as conn:
+        conn.executescript(MY_BIDS_SCHEMA_SQL)
+    logger.info("my_bids initialized: %s", db_path)
+
+
+def create_build_run(conn: sqlite3.Connection, record: dict) -> int:
+    """Insert a build-run metadata row and return its primary key."""
+    sql = """
+    INSERT INTO build_runs (
+        started_at, completed_at, status, db_path, start_date, end_date,
+        chunk_days, enrich_notices, filter_regions_json, total_days,
+        opening_rows, reserve_price_rows, award_rows, notice_rows,
+        filtered_out_rows, total_tenders_after, tenders_with_est_price_after,
+        tenders_with_win_bid_after, total_reserve_prices_after,
+        open_dt_min_after, open_dt_max_after, error_message
+    ) VALUES (
+        :started_at, :completed_at, :status, :db_path, :start_date, :end_date,
+        :chunk_days, :enrich_notices, :filter_regions_json, :total_days,
+        :opening_rows, :reserve_price_rows, :award_rows, :notice_rows,
+        :filtered_out_rows, :total_tenders_after, :tenders_with_est_price_after,
+        :tenders_with_win_bid_after, :total_reserve_prices_after,
+        :open_dt_min_after, :open_dt_max_after, :error_message
+    )
+    """
+    defaults = {
+        "started_at": None,
+        "completed_at": None,
+        "status": "running",
+        "db_path": None,
+        "start_date": None,
+        "end_date": None,
+        "chunk_days": None,
+        "enrich_notices": 0,
+        "filter_regions_json": _json_dumps([]),
+        "total_days": None,
+        "opening_rows": 0,
+        "reserve_price_rows": 0,
+        "award_rows": 0,
+        "notice_rows": 0,
+        "filtered_out_rows": 0,
+        "total_tenders_after": None,
+        "tenders_with_est_price_after": None,
+        "tenders_with_win_bid_after": None,
+        "total_reserve_prices_after": None,
+        "open_dt_min_after": None,
+        "open_dt_max_after": None,
+        "error_message": None,
+    }
+    payload = defaults | record
+    if "filter_regions_json" not in record and "filter_regions" in record:
+        payload["filter_regions_json"] = _json_dumps(record.get("filter_regions") or [])
+    cursor = conn.execute(sql, payload)
+    return int(cursor.lastrowid)
+
+
+def update_build_run(conn: sqlite3.Connection, run_id: int, record: dict) -> None:
+    """Update a build-run metadata row."""
+    allowed_fields = {
+        "completed_at",
+        "status",
+        "opening_rows",
+        "reserve_price_rows",
+        "award_rows",
+        "notice_rows",
+        "filtered_out_rows",
+        "total_tenders_after",
+        "tenders_with_est_price_after",
+        "tenders_with_win_bid_after",
+        "total_reserve_prices_after",
+        "open_dt_min_after",
+        "open_dt_max_after",
+        "error_message",
+    }
+    updates = {key: value for key, value in record.items() if key in allowed_fields}
+    if not updates:
+        return
+    assignments = ", ".join(f"{key} = :{key}" for key in updates)
+    params = updates | {"run_id": run_id}
+    conn.execute(f"UPDATE build_runs SET {assignments} WHERE id = :run_id", params)
+
+
+def create_train_run(conn: sqlite3.Connection, record: dict) -> int:
+    """Insert a train-run metadata row and return its primary key."""
+    sql = """
+    INSERT INTO train_runs (
+        started_at, completed_at, status, db_path, model_path, test_ratio,
+        filter_regions_json, filter_work_types_json, date_start, date_end,
+        raw_training_rows, prepared_rows, n_train, n_test,
+        test_mae, test_rmse, sim_valid_rate, sim_inv_below, sim_inv_above,
+        safety_margin, quantiles_json, error_message
+    ) VALUES (
+        :started_at, :completed_at, :status, :db_path, :model_path, :test_ratio,
+        :filter_regions_json, :filter_work_types_json, :date_start, :date_end,
+        :raw_training_rows, :prepared_rows, :n_train, :n_test,
+        :test_mae, :test_rmse, :sim_valid_rate, :sim_inv_below, :sim_inv_above,
+        :safety_margin, :quantiles_json, :error_message
+    )
+    """
+    defaults = {
+        "started_at": None,
+        "completed_at": None,
+        "status": "running",
+        "db_path": None,
+        "model_path": None,
+        "test_ratio": None,
+        "filter_regions_json": _json_dumps([]),
+        "filter_work_types_json": _json_dumps([]),
+        "date_start": None,
+        "date_end": None,
+        "raw_training_rows": 0,
+        "prepared_rows": 0,
+        "n_train": 0,
+        "n_test": 0,
+        "test_mae": None,
+        "test_rmse": None,
+        "sim_valid_rate": None,
+        "sim_inv_below": None,
+        "sim_inv_above": None,
+        "safety_margin": None,
+        "quantiles_json": _json_dumps([]),
+        "error_message": None,
+    }
+    payload = defaults | record
+    if "filter_regions_json" not in record and "filter_regions" in record:
+        payload["filter_regions_json"] = _json_dumps(record.get("filter_regions") or [])
+    if "filter_work_types_json" not in record and "filter_work_types" in record:
+        payload["filter_work_types_json"] = _json_dumps(record.get("filter_work_types") or [])
+    if "quantiles_json" not in record and "quantiles" in record:
+        payload["quantiles_json"] = _json_dumps(record.get("quantiles") or [])
+    cursor = conn.execute(sql, payload)
+    return int(cursor.lastrowid)
+
+
+def update_train_run(conn: sqlite3.Connection, run_id: int, record: dict) -> None:
+    """Update a train-run metadata row."""
+    allowed_fields = {
+        "completed_at",
+        "status",
+        "raw_training_rows",
+        "prepared_rows",
+        "n_train",
+        "n_test",
+        "test_mae",
+        "test_rmse",
+        "sim_valid_rate",
+        "sim_inv_below",
+        "sim_inv_above",
+        "safety_margin",
+        "quantiles_json",
+        "error_message",
+    }
+    updates = {key: value for key, value in record.items() if key in allowed_fields}
+    if "quantiles" in record and "quantiles_json" not in updates:
+        updates["quantiles_json"] = _json_dumps(record["quantiles"])
+    if not updates:
+        return
+    assignments = ", ".join(f"{key} = :{key}" for key in updates)
+    params = updates | {"run_id": run_id}
+    conn.execute(f"UPDATE train_runs SET {assignments} WHERE id = :run_id", params)
+
+
+def get_latest_build_run(conn: sqlite3.Connection) -> Optional[dict]:
+    """Return the most recent build-run metadata row."""
+    row = conn.execute(
+        "SELECT * FROM build_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    payload = dict(row)
+    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
+    return payload
+
+
+def get_latest_train_run(conn: sqlite3.Connection) -> Optional[dict]:
+    """Return the most recent train-run metadata row."""
+    row = conn.execute(
+        "SELECT * FROM train_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    payload = dict(row)
+    payload["filter_regions"] = _json_loads(payload.pop("filter_regions_json", None)) or []
+    payload["filter_work_types"] = _json_loads(payload.pop("filter_work_types_json", None)) or []
+    payload["quantiles"] = _json_loads(payload.pop("quantiles_json", None)) or []
+    return payload
+
 
 def upsert_tender(conn: sqlite3.Connection, record: dict) -> None:
     """
-    tenders ?뚯씠釉?UPSERT.
-    湲곗〈 ?덉퐫?쒓? ?덉쑝硫?NULL???꾨땶 ?좉퇋媛믪쑝濡쒕쭔 ??뼱?곷땲??(COALESCE ?꾨왂).
+    Upsert a tender row.
+
+    Existing non-null values are preserved when the new payload is missing that field.
     """
     sql = """
     INSERT INTO tenders (
@@ -144,23 +435,29 @@ def upsert_tender(conn: sqlite3.Connection, record: dict) -> None:
         raw_progress    = COALESCE(excluded.raw_progress,    raw_progress),
         updated_at      = CURRENT_TIMESTAMP
     """
-    # Provide defaults for missing keys
     defaults = {
-        "notice_no": None, "notice_ord": "000", "notice_name": None,
-        "org_name": None, "region": None, "work_type": None,
-        "base_amount": None, "open_datetime": None, "est_price": None,
-        "win_bid": None, "second_bid": None, "bidders_count": None,
-        "lower_rate": None, "openg_corp_info": None, "raw_progress": None,
+        "notice_no": None,
+        "notice_ord": "000",
+        "notice_name": None,
+        "org_name": None,
+        "region": None,
+        "work_type": None,
+        "base_amount": None,
+        "open_datetime": None,
+        "est_price": None,
+        "win_bid": None,
+        "second_bid": None,
+        "bidders_count": None,
+        "lower_rate": None,
+        "openg_corp_info": None,
+        "raw_progress": None,
     }
     defaults.update(record)
     conn.execute(sql, defaults)
 
 
 def upsert_reserve_price(conn: sqlite3.Connection, record: dict) -> None:
-    """
-    reserve_prices ?뚯씠釉?INSERT OR IGNORE.
-    ?숈씪 (notice_no, notice_ord, seq_no)??以묐났 ?쎌엯?섏? ?딆뒿?덈떎.
-    """
+    """Insert a reserve-price row and ignore duplicates by notice/sequence."""
     sql = """
     INSERT OR IGNORE INTO reserve_prices (
         notice_no, notice_ord, bid_clsfc_no, rbid_no,
@@ -171,10 +468,14 @@ def upsert_reserve_price(conn: sqlite3.Connection, record: dict) -> None:
     )
     """
     defaults = {
-        "notice_no": None, "notice_ord": "000",
-        "bid_clsfc_no": "0", "rbid_no": "000",
-        "seq_no": None, "reserve_price": None,
-        "is_drawn": 0, "draw_count": 0,
+        "notice_no": None,
+        "notice_ord": "000",
+        "bid_clsfc_no": "0",
+        "rbid_no": "000",
+        "seq_no": None,
+        "reserve_price": None,
+        "is_drawn": 0,
+        "draw_count": 0,
     }
     defaults.update(record)
     conn.execute(sql, defaults)
@@ -182,57 +483,44 @@ def upsert_reserve_price(conn: sqlite3.Connection, record: dict) -> None:
 
 def fetch_training_data(
     conn: sqlite3.Connection,
-    filter_regions: Optional[List[str]] = None,
-    filter_work_types: Optional[List[str]] = None,
+    filter_regions: Optional[list[str]] = None,
+    filter_work_types: Optional[list[str]] = None,
     date_start: Optional[str] = None,
     date_end: Optional[str] = None,
 ) -> list[dict]:
     """
-    紐⑤뜽 ?숈뒿???ъ슜???좏슚 ?덉퐫?쒕? 諛섑솚?⑸땲??
-    湲곕낯 議곌굔: base_amount > 0, est_price > 0.
+    Fetch the rows eligible for model training.
 
-    Parameters
-    ----------
-    filter_regions    : 吏???ㅼ썙??紐⑸줉 (?? ["寃쎄린"]).  None/鍮?由ъ뒪??= ?꾩껜.
-                        region 而щ읆???ㅼ썙?쒕? LIKE 寃?됲빀?덈떎.
-    filter_work_types : 怨듭쥌紐??ㅼ썙??紐⑸줉 (?? ["議곌꼍?쒖꽕臾쇱꽕移섍났?ъ뾽"]).
-                        work_type 而щ읆??LIKE 寃?됲빀?덈떎.
-                        (enrich_notices=True 濡??섏쭛??寃쎌슦?먮쭔 ?좏슚)
-    date_start        : 媛쒖같?쇱떆 ?섑븳 (?? "2023-01-01").  None = ?쒗븳 ?놁쓬.
-    date_end          : 媛쒖같?쇱떆 ?곹븳 (?? "2023-01-31").  None = ?쒗븳 ?놁쓬.
-                        ?좎쭨留??섍린硫??먮룞?쇰줈 " 23:59:59" 瑜?遺숈뿬 ?대떦 ???꾩껜瑜??ы븿?⑸땲??
+    Only rows with both `base_amount` and `est_price` populated are returned.
     """
     conditions: list[str] = [
         "base_amount IS NOT NULL",
-        "base_amount  > 0",
-        "est_price    IS NOT NULL",
-        "est_price    > 0",
+        "base_amount > 0",
+        "est_price IS NOT NULL",
+        "est_price > 0",
     ]
     params: list[Any] = []
 
-    # 吏???꾪꽣 (OR 議곌굔 ???ㅼ썙??以??섎굹 ?ы븿)
     if filter_regions:
         region_clauses = " OR ".join(["region LIKE ?"] * len(filter_regions))
         conditions.append(f"({region_clauses})")
-        params.extend(f"%{r}%" for r in filter_regions)
+        params.extend(f"%{region}%" for region in filter_regions)
 
-    # 怨듭쥌 ?꾪꽣 (OR 議곌굔)
     if filter_work_types:
-        wt_clauses = " OR ".join(["work_type LIKE ?"] * len(filter_work_types))
-        conditions.append(f"({wt_clauses})")
-        params.extend(f"%{w}%" for w in filter_work_types)
+        work_type_clauses = " OR ".join(["work_type LIKE ?"] * len(filter_work_types))
+        conditions.append(f"({work_type_clauses})")
+        params.extend(f"%{work_type}%" for work_type in filter_work_types)
 
-    # ?좎쭨 踰붿쐞 ?꾪꽣
     if date_start:
         conditions.append("open_datetime >= ?")
         params.append(str(date_start))
+
     if date_end:
-        # ?좎쭨 臾몄옄??10???대㈃ ?대떦 ?쇱쓽 ?앷퉴吏 ?ы븿
-        end_val = str(date_end)
-        if len(end_val) == 10:
-            end_val = end_val + " 23:59:59"
+        end_value = str(date_end)
+        if len(end_value) == 10:
+            end_value = end_value + " 23:59:59"
         conditions.append("open_datetime <= ?")
-        params.append(end_val)
+        params.append(end_value)
 
     where = "\n      AND ".join(conditions)
     sql = f"""
@@ -246,63 +534,18 @@ def fetch_training_data(
     """
     rows = conn.execute(sql, params).fetchall()
     logger.info(
-        "fetch_training_data: %d rows  (filter_regions=%s, filter_work_types=%s, date=%s~%s)",
+        "fetch_training_data: %d rows (region_filters=%s, work_type_filters=%s, date=%s~%s)",
         len(rows),
-        filter_regions or "?꾩껜",
-        filter_work_types or "?꾩껜",
+        filter_regions or "ALL",
+        filter_work_types or "ALL",
         date_start or "-",
         date_end or "-",
     )
-    return [dict(r) for r in rows]
-
-
-# ??? my_bids ?ㅽ궎留????????????????????????????????????????????????????????????
-
-MY_BIDS_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS my_bids (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    notice_no        TEXT    NOT NULL UNIQUE,   -- ?낆같怨듦퀬踰덊샇
-    notice_name      TEXT,                      -- 怨듦퀬紐?
-    org_name         TEXT,                      -- 諛쒖＜湲곌?紐?
-    region           TEXT,                      -- 吏??
-    work_type        TEXT,                      -- ?낆쥌(怨듭쥌)
-    base_amount      REAL,                      -- 湲곗큹湲덉븸 (??
-    lower_rate       REAL,                      -- ?숈같?섑븳??(%)
-    bid_deadline     TEXT,                      -- ?낆같 留덇컧?쇱떆
-    open_datetime    TEXT,                      -- 媛쒖같?덉젙?쇱떆
-    my_bid_amount    REAL,                      -- ???ъ같湲덉븸 (??
-    my_bid_rate      REAL,                      -- ???ъ같??(%)
-    recommended_amt  REAL,                      -- ?쒖뒪??異붿쿇 ?ъ같媛
-    mc_valid_pct     REAL,                      -- 異붿쿇 ??Monte Carlo ?좏슚?뺣쪧
-    status           TEXT    DEFAULT 'pending', -- pending / won / lost / invalid
-    actual_win_amt   REAL,                      -- ?ㅼ젣 ?숈같湲덉븸 (寃곌낵 ?뺤씤 ??
-    actual_lower_amt REAL,                      -- ?ㅼ젣 ?섑븳湲덉븸 (寃곌낵 ?뺤씤 ??
-    is_my_win        INTEGER DEFAULT 0,         -- ?닿? ?숈같 ?щ? (1=?숈같)
-    memo             TEXT,                      -- 硫붾え
-    registered_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
-    updated_at       TEXT    DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_mybids_status
-    ON my_bids(status);
-CREATE INDEX IF NOT EXISTS idx_mybids_open
-    ON my_bids(open_datetime);
-"""
-
-
-def init_my_bids(db_path: str = DB_PATH) -> None:
-    """my_bids ?뚯씠釉붿쓣 ?앹꽦?⑸땲??(?대? 議댁옱?섎㈃ 臾댁떆)."""
-    with db_session(db_path) as conn:
-        conn.executescript(MY_BIDS_SCHEMA_SQL)
-    logger.info("my_bids initialized: %s", db_path)
+    return [dict(row) for row in rows]
 
 
 def upsert_my_bid(conn: sqlite3.Connection, record: dict) -> int:
-    """
-    my_bids ?뚯씠釉붿뿉 ?ъ같 ?뺣낫瑜??깅줉 ?먮뒗 ?낅뜲?댄듃?⑸땲??
-    notice_no媛 UNIQUE?대?濡??щ벑濡???湲곗〈 ?덉퐫?쒕? ??뼱?곷땲??
-    諛섑솚: rowid
-    """
+    """Insert or update an operator-managed bid decision row."""
     sql = """
     INSERT INTO my_bids (
         notice_no, notice_name, org_name, region, work_type,
@@ -333,12 +576,21 @@ def upsert_my_bid(conn: sqlite3.Connection, record: dict) -> int:
         updated_at      = CURRENT_TIMESTAMP
     """
     defaults = {
-        "notice_no": None, "notice_name": None, "org_name": None,
-        "region": None, "work_type": None, "base_amount": None,
-        "lower_rate": None, "bid_deadline": None, "open_datetime": None,
-        "my_bid_amount": None, "my_bid_rate": None,
-        "recommended_amt": None, "mc_valid_pct": None,
-        "status": "pending", "memo": None,
+        "notice_no": None,
+        "notice_name": None,
+        "org_name": None,
+        "region": None,
+        "work_type": None,
+        "base_amount": None,
+        "lower_rate": None,
+        "bid_deadline": None,
+        "open_datetime": None,
+        "my_bid_amount": None,
+        "my_bid_rate": None,
+        "recommended_amt": None,
+        "mc_valid_pct": None,
+        "status": "pending",
+        "memo": None,
     }
     defaults.update(record)
     cursor = conn.execute(sql, defaults)
@@ -346,31 +598,34 @@ def upsert_my_bid(conn: sqlite3.Connection, record: dict) -> int:
 
 
 def get_my_bids(conn: sqlite3.Connection) -> list[dict]:
-    """紐⑤뱺 my_bids ?덉퐫?쒕? 媛쒖같?덉젙?쇱떆 ?대┝李⑥닚?쇰줈 諛섑솚?⑸땲??"""
-    rows = conn.execute("""
-        SELECT * FROM my_bids ORDER BY open_datetime DESC NULLS LAST
-    """).fetchall()
-    return [dict(r) for r in rows]
+    """Return all rows in `my_bids`, newest opening date first."""
+    rows = conn.execute(
+        "SELECT * FROM my_bids ORDER BY open_datetime DESC NULLS LAST"
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def get_my_bid(conn: sqlite3.Connection, notice_no: str) -> Optional[dict]:
-    """怨듦퀬踰덊샇濡?my_bid ?④굔 議고쉶."""
+    """Return a single tracked bid row by notice number."""
     row = conn.execute(
-        "SELECT * FROM my_bids WHERE notice_no = ?", (notice_no,)
+        "SELECT * FROM my_bids WHERE notice_no = ?",
+        (notice_no,),
     ).fetchone()
     return dict(row) if row else None
 
 
 def get_pending_my_bids(conn: sqlite3.Connection) -> list[dict]:
-    """status='pending'?닿퀬 open_datetime??怨쇨굅???덉퐫?쒕쭔 諛섑솚?⑸땲??"""
-    rows = conn.execute("""
+    """Return pending bids whose opening date has already passed in KST."""
+    rows = conn.execute(
+        """
         SELECT * FROM my_bids
         WHERE status = 'pending'
           AND open_datetime IS NOT NULL
           AND open_datetime < datetime('now', '+9 hours')
         ORDER BY open_datetime ASC
-    """).fetchall()
-    return [dict(r) for r in rows]
+        """
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def update_my_bid_result(
@@ -381,26 +636,29 @@ def update_my_bid_result(
     actual_lower_amt: Optional[float] = None,
     is_my_win: int = 0,
 ) -> None:
-    """?ъ같 寃곌낵瑜??낅뜲?댄듃?⑸땲??"""
-    conn.execute("""
+    """Update the recorded outcome for a tracked bid."""
+    conn.execute(
+        """
         UPDATE my_bids SET
-            status          = ?,
-            actual_win_amt  = COALESCE(?, actual_win_amt),
+            status           = ?,
+            actual_win_amt   = COALESCE(?, actual_win_amt),
             actual_lower_amt = COALESCE(?, actual_lower_amt),
-            is_my_win       = ?,
-            updated_at      = CURRENT_TIMESTAMP
+            is_my_win        = ?,
+            updated_at       = CURRENT_TIMESTAMP
         WHERE notice_no = ?
-    """, (status, actual_win_amt, actual_lower_amt, is_my_win, notice_no))
+        """,
+        (status, actual_win_amt, actual_lower_amt, is_my_win, notice_no),
+    )
 
 
 def delete_my_bid(conn: sqlite3.Connection, bid_id: int) -> None:
-    """my_bid ?덉퐫?쒕? ??젣?⑸땲??"""
+    """Delete a tracked bid row by primary key."""
     conn.execute("DELETE FROM my_bids WHERE id = ?", (bid_id,))
 
 
 def get_db_stats(conn: sqlite3.Connection) -> dict:
-    """DB ?꾪솴 ?붿빟 諛섑솚."""
-    stats = {}
+    """Return basic repository-level database statistics."""
+    stats: dict[str, Any] = {}
     stats["total_tenders"] = conn.execute("SELECT COUNT(*) FROM tenders").fetchone()[0]
     stats["tenders_with_est_price"] = conn.execute(
         "SELECT COUNT(*) FROM tenders WHERE est_price IS NOT NULL"
@@ -416,4 +674,3 @@ def get_db_stats(conn: sqlite3.Connection) -> dict:
     ).fetchone()
     stats["open_dt_min"], stats["open_dt_max"] = row[0], row[1]
     return stats
-
